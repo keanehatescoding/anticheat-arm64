@@ -4423,7 +4423,8 @@ static int check_implicit_layers(int pid)
 }
 
 /* Periodic counterpart. Unlike the environ-based checks (LD_PRELOAD,
- * VK layer env vars), which read something fixed at exec() time,
+ * VK layer env vars), which read the initial environment block (normally
+ * unchanged after exec(), though the process can rewrite it, #111),
  * manifest files live on disk and can change while a session is
  * running -- so this re-scans every cycle rather than checking once per
  * pid, but only ever warns when an unrecognized (name, library_path) pair appears
