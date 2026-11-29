@@ -114,7 +114,7 @@ the same protocol" case this guards against), independent of whatever
    git checkout -b "release/pin-v$ver-checksum"
    sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" packaging/aur/PKGBUILD
    sed -i "s/^\tsha256sums = .*/\tsha256sums = $sum/" packaging/aur/.SRCINFO
-   git commit -am "release: pin v$ver tarball checksum in in-repo AUR copy"
+   git commit -S -am "release: pin v$ver tarball checksum in in-repo AUR copy"
    git push -u origin "release/pin-v$ver-checksum"
    # then open a PR into master and merge it once required checks pass
    ```
@@ -122,10 +122,13 @@ the same protocol" case this guards against), independent of whatever
    `master` is protected by the `protect-master` ruleset (pull request
    required, required status checks, signed commits, linear history), so
    this lands through a pull request like any other change, never a direct
-   push. **Squash-merge** it so GitHub creates (and signs) the commit on
-   `master`; a rebase merge would keep your original, possibly unsigned,
-   commit and be rejected. Do this before merging any other PR, because
-   every PR's CI fails on the SKIP guard until it lands.
+   push. Sign the commit (`-S` above) and confirm GitHub shows it as
+   **Verified** before merging: GitHub's docs say unsigned commits on a PR
+   branch can block the merge even when the final commit is signed.
+   **Squash-merge** it so GitHub creates (and signs) the commit on
+   `master`; a rebase merge keeps your original commit as-is. Do this
+   before merging any other PR, because every PR's CI fails on the SKIP
+   guard until it lands.
 
    This is deliberately a separate commit *after* the tag — the tag
    itself stays exactly as tagged. Never point `source=` at a local or
