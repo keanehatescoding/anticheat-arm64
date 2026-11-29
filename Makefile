@@ -457,7 +457,7 @@ ci-aur-check:
 		echo "::error file=src/anticheat_module.c::MODULE_VERSION=$$modver disagrees with dkms.conf PACKAGE_VERSION=$$dkmsver (RELEASING.md: bump together)"; \
 		fail=1; \
 	fi; \
-	debver="$$(sed -n 's/^hypranticheat (\([^-)]*\).*/\1/p' packaging/debian/changelog)"; \
+	debver="$$(sed -n 's/^hypranticheat (\([^-)]*\).*/\1/p' packaging/debian/changelog | head -n 1)"; \
 	if [ "$$debver" != "$$dkmsver" ]; then \
 		echo "::error file=packaging/debian/changelog::version=$$debver disagrees with dkms.conf PACKAGE_VERSION=$$dkmsver (RELEASING.md: bump together)"; \
 		fail=1; \

@@ -3434,4 +3434,4 @@ MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("kernel-anticheat project");
 MODULE_DESCRIPTION("Kernel-mode anticheat: syscall/module integrity, "
                    "process protection, ptrace denial, RWX scan");
-MODULE_VERSION("1.0.0");
+MODULE_VERSION("0.9.0");
