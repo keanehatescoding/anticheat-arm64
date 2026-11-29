@@ -123,7 +123,8 @@ where the relevant code lives:
   `/proc/<pid>/environ` is a live read of the process's own memory, not a
   kernel-held copy, so a preloaded library's constructor can overwrite
   its own `LD_PRELOAD=` entry before the first periodic check and the
-  check then reports "not set" for the rest of the process's life
+  check then finds nothing for the rest of the process's life (the CLI
+  prints "not set"; the periodic check stays silent)
   (padding the launch environment past the 256 KiB read buffer instead
   makes the check inconclusive; that is logged once per pid, never
   reported as clean). A "not set" result is not proof of absence. Closing

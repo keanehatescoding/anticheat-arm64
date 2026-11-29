@@ -368,10 +368,11 @@ against a real loaded module, for each of Vulkan, GLX/OpenGL, and EGL.
 
 `scan --pid N --check-preload` and `scan --pid N --check-vklayers` both
 read a process's `/proc/<pid>/environ` for specific variables and report
-them if set. Together these close the two documented render-hook blind
-spots above: a cheat that intercepts `vkQueuePresentKHR` via library
-interposition or a Vulkan layer, rather than inline-patching bytes, never
-shows up in the render-hook check, since neither ever touches the target
+them if set. Together these give a heuristic signal for the two
+documented render-hook blind spots above (not a guarantee: the target can
+overwrite its own environment block, see below): a cheat that intercepts
+`vkQueuePresentKHR` via library interposition or a Vulkan layer, rather
+than inline-patching bytes, never shows up in the render-hook check, since neither ever touches the target
 function's actual code — but both require setting something in the
 process's environment to get loaded in the first place, with one
 exception, closed separately below: an *implicit* Vulkan layer needs no
@@ -394,8 +395,9 @@ calls don't rewrite it, so it normally reflects what the process launched
 with. **It is a live read of the target's memory, not a kernel-held
 copy**, so it can be evaded: a preloaded library's constructor can
 overwrite its own `LD_PRELOAD=` string before the first periodic check
-(default 10 s) and the check then reports "not set" for the rest of the
-process's life; padding the launch environment past the 256 KiB read
+(default 10 s) and the check then finds nothing for the rest of the
+process's life (`scan --check-preload` prints "not set"; the periodic
+check stays silent); padding the launch environment past the 256 KiB read
 buffer makes the check inconclusive (logged once per pid, never reported
 as clean). A "not set" result is therefore not proof of absence. Reading
 the exec-time environment from a source the process can't rewrite (a

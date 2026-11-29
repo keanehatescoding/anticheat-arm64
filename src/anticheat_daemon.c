@@ -3206,9 +3206,10 @@ static void anon_baseline_check(int pid, const char *comm, unsigned int count,
  * the process launched with -- but it is NOT a kernel-held copy and the
  * process can overwrite the block directly. A preloaded library's
  * constructor can memset() its own LD_PRELOAD= entry before the first
- * periodic check runs, after which this reports "not set" for the rest of
- * the process's life (#111). Treat a hit as a signal, never a not-set
- * result as proof of absence. NUL-separated KEY=VALUE entries.
+ * periodic check runs, after which this finds no entry for the rest of
+ * the process's life: `scan --check-preload` then prints "not set" and the
+ * periodic check stays silent (#111). Treat a hit as a signal, never a
+ * not-found result as proof of absence. NUL-separated KEY=VALUE entries.
  *
  * Reads environ exactly once and checks every entry against all of
  * `vars` in the same pass (rather than making callers re-open/re-read
@@ -3521,7 +3522,7 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%s): LD_PRELOAD=%s set at exec -- "
+        logmsg(LOG_WARNING, "pid %d (%s): LD_PRELOAD=%s observed in environment -- "
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
                "informational only, not a verdict on its own",
@@ -3643,7 +3644,7 @@ static void check_vk_layers_periodic(void)
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             if (!vars[j].found)
                 continue;
-            logmsg(LOG_WARNING, "pid %d (%s): %s=%s set at exec -- "
+            logmsg(LOG_WARNING, "pid %d (%s): %s=%s observed in environment -- "
                    "common for legitimate overlay tools (MangoHud) as well "
                    "as Vulkan-layer-based hooking; informational only, not "
                    "a verdict on its own",
