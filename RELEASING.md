@@ -49,7 +49,8 @@ the same protocol" case this guards against), independent of whatever
    `pkgver` in `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` (plus
    the version in `.SRCINFO`'s `source =` line), the top entry of
    `packaging/debian/changelog`, and `Version:` plus a `%changelog` entry
-   in `packaging/fedora/hypranticheat.spec` (step 9 has the commands).
+   in `packaging/fedora/hypranticheat.spec` (the commands are listed under
+   step 9; run them here, once, not again after tagging).
    Leave `sha256sums=('SKIP')` in both AUR files — and reset it to `SKIP`
    if the previous release pinned a real checksum — because the tagged
    commit cannot contain its own tarball's checksum (step 7 pins it
@@ -110,11 +111,13 @@ the same protocol" case this guards against), independent of whatever
      "https://github.com/keanehatescoding/anticheat-arm64/archive/refs/tags/v$ver.tar.gz"
    sum="$(sha256sum "$tarball" | cut -d' ' -f1)"
    [ "${#sum}" -eq 64 ] || { echo "bad checksum: '$sum'" >&2; exit 1; }
-   git checkout master && git pull --ff-only
+   git checkout master          # separate commands: a failure of either must stop the script
+   git pull --ff-only
    git checkout -b "release/pin-v$ver-checksum"
    sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" packaging/aur/PKGBUILD
    sed -i "s/^\tsha256sums = .*/\tsha256sums = $sum/" packaging/aur/.SRCINFO
-   git commit -S -am "release: pin v$ver tarball checksum in in-repo AUR copy"
+   git add packaging/aur/PKGBUILD packaging/aur/.SRCINFO   # only these two files
+   git commit -S -m "release: pin v$ver tarball checksum in in-repo AUR copy"
    git push -u origin "release/pin-v$ver-checksum"
    # then open a PR into master and merge it once required checks pass
    ```
@@ -150,10 +153,11 @@ the same protocol" case this guards against), independent of whatever
    `pkgver` change, if the *packaging* changes but upstream didn't —
    e.g. a PKGBUILD fix.)
 
-9. Bump the in-repo Debian and Fedora packaging to match (neither is
-   published anywhere automatically — no PPA/COPR is wired up — this just
-   keeps `packaging/` buildable at the new version for anyone building
-   locally, same as AUR's `pkgrel` note above):
+9. Reference for step 2 — the Debian and Fedora bump commands. Run them
+   **once, before tagging**, as part of step 2's commit; do not repeat them
+   after the tag. (Neither package is published anywhere automatically — no
+   PPA/COPR is wired up — this just keeps `packaging/` buildable at the new
+   version for anyone building locally, same as AUR's `pkgrel` note above):
 
    ```sh
    # packaging/debian/changelog -- new entry at the top, e.g. via dch:
