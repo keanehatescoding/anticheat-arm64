@@ -117,7 +117,11 @@ the same protocol" case this guards against), independent of whatever
    sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" packaging/aur/PKGBUILD
    sed -i "s/^\tsha256sums = .*/\tsha256sums = $sum/" packaging/aur/.SRCINFO
    git add packaging/aur/PKGBUILD packaging/aur/.SRCINFO   # only these two files
-   git commit -S -m "release: pin v$ver tarball checksum in in-repo AUR copy"
+   # Scope the commit to those paths too: `git add` does not unstage other
+   # files that were already staged, and a plain `git commit` would carry
+   # them into this release commit.
+   git commit -S -m "release: pin v$ver tarball checksum in in-repo AUR copy" -- \
+     packaging/aur/PKGBUILD packaging/aur/.SRCINFO
    git push -u origin "release/pin-v$ver-checksum"
    # then open a PR into master and merge it once required checks pass
    ```
