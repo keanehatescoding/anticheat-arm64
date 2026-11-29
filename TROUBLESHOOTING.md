@@ -106,9 +106,28 @@ So in the state this project ships in:
   instructions actually tell you to use, not a guarantee against every
   possible way to load a `.ko`.
 - **To remove the DKMS registration entirely** (if installed via
-  `scripts/dkms-install.sh`): `sudo dkms remove -m anticheat -v 0.9.0
-  --all` (see `dkms.conf`'s `PACKAGE_VERSION`). This stops future
-  rebuild-on-kernel-upgrade too, not just loading.
+  `scripts/dkms-install.sh`): remove *every registered version*, not just
+  the version in the current checkout — an older checkout may have left
+  `1.0.0` behind while this one says `0.9.0`, and a single hard-coded
+  version would leave that old registration (and its future
+  rebuild-on-kernel-upgrade) in place. Check what is registered first:
+
+  ```sh
+  dkms status | grep anticheat
+  # for each version shown, e.g. 0.9.0 or 1.0.0:
+  sudo dkms remove -m anticheat -v <VERSION> --all
+  ```
+
+  Or remove them all in one pass:
+
+  ```sh
+  dkms status -m anticheat \
+    | sed -n 's/^anticheat\/\([^,:]*\).*/\1/p' \
+    | sort -u \
+    | while read -r v; do sudo dkms remove -m anticheat -v "$v" --all; done
+  ```
+
+  This stops future rebuild-on-kernel-upgrade too, not just loading.
 
 ## Getting a real crash dump
 
