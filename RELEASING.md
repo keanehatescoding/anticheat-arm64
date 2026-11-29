@@ -45,6 +45,17 @@ the same protocol" case this guards against), independent of whatever
    `src/anticheat_module.c` to the new version, together, in one commit.
    Bump `AC_IOCTL_VERSION` in `src/anticheat.h` too, but only if this
    release actually changes the ioctl struct layout.
+   In the same commit, also move the in-repo packaging to the new version:
+   `pkgver` in `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` (plus
+   the version in `.SRCINFO`'s `source =` line), the top entry of
+   `packaging/debian/changelog`, and `Version:` plus a `%changelog` entry
+   in `packaging/fedora/hypranticheat.spec` (the commands are listed under
+   step 9; run them here, once, not again after tagging).
+   Leave `sha256sums=('SKIP')` in both AUR files — and reset it to `SKIP`
+   if the previous release pinned a real checksum — because the tagged
+   commit cannot contain its own tarball's checksum (step 7 pins it
+   afterwards). `make ci-aur-check` fails if any of these disagree with
+   `dkms.conf`.
 3. Open that as a normal PR (same flow as every other change in this
    repo — see recent merged PRs), get it through CI, merge it.
 4. Tag the merged commit and push the tag:
@@ -83,7 +94,51 @@ the same protocol" case this guards against), independent of whatever
    need root). This is **not** a substitute for real load-time testing of
    the kernel module on a live kernel — see point 5 above — just a check
    that the assets actually shipped aren't obviously broken.
-7. Update the AUR package (`PKGBUILD`) to match:
+7. Pin the release tarball's checksum in **this** repo's AUR working
+   copy. The tagged commit cannot contain the checksum of its own
+   tarball, so `packaging/aur/PKGBUILD` necessarily still says
+   `sha256sums=('SKIP')` at the tag. Once the Release assets exist,
+   fetch the immutable tarball and commit the real checksum here —
+   otherwise `make ci` fails on every later CI run: `ci.yml` checks out
+   with `fetch-depth: 0`, so `ci-aur-check` sees the `v<VERSION>` tag
+   with SKIP still present and reports the mismatch.
+
+   ```sh
+   set -euo pipefail          # a failed download must not yield an empty checksum
+   ver=<VERSION>
+   tarball="/tmp/hypranticheat-$ver.tar.gz"
+   curl -fL -o "$tarball" \
+     "https://github.com/keanehatescoding/anticheat-arm64/archive/refs/tags/v$ver.tar.gz"
+   sum="$(sha256sum "$tarball" | cut -d' ' -f1)"
+   [ "${#sum}" -eq 64 ] || { echo "bad checksum: '$sum'" >&2; exit 1; }
+   git checkout master          # separate commands: a failure of either must stop the script
+   git pull --ff-only
+   git checkout -b "release/pin-v$ver-checksum"
+   sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" packaging/aur/PKGBUILD
+   sed -i "s/^\tsha256sums = .*/\tsha256sums = $sum/" packaging/aur/.SRCINFO
+   git add packaging/aur/PKGBUILD packaging/aur/.SRCINFO   # only these two files
+   git commit -S -m "release: pin v$ver tarball checksum in in-repo AUR copy"
+   git push -u origin "release/pin-v$ver-checksum"
+   # then open a PR into master and merge it once required checks pass
+   ```
+
+   `master` is protected by the `protect-master` ruleset (pull request
+   required, required status checks, signed commits, linear history), so
+   this lands through a pull request like any other change, never a direct
+   push. Sign the commit (`-S` above) and confirm GitHub shows it as
+   **Verified** before merging: GitHub's docs say unsigned commits on a PR
+   branch can block the merge even when the final commit is signed.
+   **Squash-merge** it so GitHub creates (and signs) the commit on
+   `master`; a rebase merge keeps your original commit as-is. Do this
+   before merging any other PR, because every PR's CI fails on the SKIP
+   guard until it lands.
+
+   This is deliberately a separate commit *after* the tag — the tag
+   itself stays exactly as tagged. Never point `source=` at a local or
+   alternate URL just to make the check pass.
+
+8. Update the AUR package (`PKGBUILD`) in its own repository, using the
+   same tarball checksum pinned in step 7:
 
    ```sh
    # in the AUR package's own git checkout, not this repo:
@@ -93,13 +148,16 @@ the same protocol" case this guards against), independent of whatever
    git commit -am "Update to v<VERSION>" && git push
    ```
 
-   (`pkgrel` only bumps on its own, without a `pkgver` change, if the
-   *packaging* changes but upstream didn't — e.g. a PKGBUILD fix.)
+   (`updpkgsums` here computes the same checksum as step 7 against the
+   same immutable tarball. `pkgrel` only bumps on its own, without a
+   `pkgver` change, if the *packaging* changes but upstream didn't —
+   e.g. a PKGBUILD fix.)
 
-8. Bump the in-repo Debian and Fedora packaging to match (neither is
-   published anywhere automatically — no PPA/COPR is wired up — this just
-   keeps `packaging/` buildable at the new version for anyone building
-   locally, same as AUR's `pkgrel` note above):
+9. Reference for step 2 — the Debian and Fedora bump commands. Run them
+   **once, before tagging**, as part of step 2's commit; do not repeat them
+   after the tag. (Neither package is published anywhere automatically — no
+   PPA/COPR is wired up — this just keeps `packaging/` buildable at the new
+   version for anyone building locally, same as AUR's `pkgrel` note above):
 
    ```sh
    # packaging/debian/changelog -- new entry at the top, e.g. via dch:

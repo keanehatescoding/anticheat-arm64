@@ -418,6 +418,9 @@ ci-actions-pin-check:
 # source-URL pin is skipped (with a warning); the file-consistency checks
 # still run. Set GITHUB_REPOSITORY=owner/repo explicitly to enforce the pin
 # locally.
+# The SKIP guard below anchors to the assignment line: prose in PKGBUILD
+# quotes sha256sums=('SKIP') as an example and must not keep the check red
+# after RELEASING.md step 7 pins the real post-tag checksum.
 ci-aur-check:
 	@set -eu; \
 	pkgbase="$$(sed -n 's/^pkgbase=//p' packaging/aur/PKGBUILD)"; \
@@ -457,7 +460,7 @@ ci-aur-check:
 		echo "::error file=src/anticheat_module.c::MODULE_VERSION=$$modver disagrees with dkms.conf PACKAGE_VERSION=$$dkmsver (RELEASING.md: bump together)"; \
 		fail=1; \
 	fi; \
-	debver="$$(sed -n 's/^hypranticheat (\([^-)]*\).*/\1/p' packaging/debian/changelog)"; \
+	debver="$$(sed -n 's/^hypranticheat (\([^-)]*\).*/\1/p' packaging/debian/changelog | head -n 1)"; \
 	if [ "$$debver" != "$$dkmsver" ]; then \
 		echo "::error file=packaging/debian/changelog::version=$$debver disagrees with dkms.conf PACKAGE_VERSION=$$dkmsver (RELEASING.md: bump together)"; \
 		fail=1; \
@@ -467,8 +470,8 @@ ci-aur-check:
 		echo "::error file=packaging/fedora/hypranticheat.spec::Version=$$specver disagrees with dkms.conf PACKAGE_VERSION=$$dkmsver (RELEASING.md: bump together)"; \
 		fail=1; \
 	fi; \
-	if grep -q "sha256sums=('SKIP')" packaging/aur/PKGBUILD && git tag --list "v$$pkgver" | grep -q .; then \
-		echo "::error file=packaging/aur/PKGBUILD::v$$pkgver is tagged but sha256sums is still SKIP -- run updpkgsums (issue #46)"; \
+	if grep -q "^sha256sums=('SKIP')" packaging/aur/PKGBUILD && git tag --list "v$$pkgver" | grep -q .; then \
+		echo "::error file=packaging/aur/PKGBUILD::v$$pkgver is tagged but sha256sums is still SKIP -- do the post-tag in-repo checksum step in RELEASING.md (step 7): download the release tarball and pin its sha256 in packaging/aur/PKGBUILD and .SRCINFO (issue #46)"; \
 		fail=1; \
 	fi; \
 	exit $$fail

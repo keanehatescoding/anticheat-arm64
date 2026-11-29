@@ -1,5 +1,5 @@
 Name:           hypranticheat
-Version:        1.0.0
+Version:        0.9.0
 Release:        1%{?dist}
 Summary:        Kernel-mode anticheat: syscall/module integrity, ptrace denial, RWX/anon-exec detection
 
@@ -224,6 +224,10 @@ fi
 exit 0
 
 %changelog
+* Sun Nov 29 2026 keanehatescoding <noreply@users.noreply.github.com> - 0.9.0-1
+- First tagged upstream release (pre-1.0; kernel module not independently
+  audited, see THREAT_MODEL.md).
+
 * Wed Aug 26 2026 keanehatescoding <noreply@users.noreply.github.com> - 1.0.0-1
 - Initial Fedora packaging: hypranticheat (daemon/CLI) and
   hypranticheat-dkms (kernel module via DKMS + Secure Boot MOK signing,
