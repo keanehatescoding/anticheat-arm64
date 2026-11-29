@@ -45,6 +45,16 @@ the same protocol" case this guards against), independent of whatever
    `src/anticheat_module.c` to the new version, together, in one commit.
    Bump `AC_IOCTL_VERSION` in `src/anticheat.h` too, but only if this
    release actually changes the ioctl struct layout.
+   In the same commit, also move the in-repo packaging to the new version:
+   `pkgver` in `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` (plus
+   the version in `.SRCINFO`'s `source =` line), the top entry of
+   `packaging/debian/changelog`, and `Version:` plus a `%changelog` entry
+   in `packaging/fedora/hypranticheat.spec` (step 9 has the commands).
+   Leave `sha256sums=('SKIP')` in both AUR files — and reset it to `SKIP`
+   if the previous release pinned a real checksum — because the tagged
+   commit cannot contain its own tarball's checksum (step 7 pins it
+   afterwards). `make ci-aur-check` fails if any of these disagree with
+   `dkms.conf`.
 3. Open that as a normal PR (same flow as every other change in this
    repo — see recent merged PRs), get it through CI, merge it.
 4. Tag the merged commit and push the tag:
@@ -93,14 +103,29 @@ the same protocol" case this guards against), independent of whatever
    with SKIP still present and reports the mismatch.
 
    ```sh
+   set -euo pipefail          # a failed download must not yield an empty checksum
    ver=<VERSION>
-   curl -fL -o "/tmp/hypranticheat-$ver.tar.gz" \
+   tarball="/tmp/hypranticheat-$ver.tar.gz"
+   curl -fL -o "$tarball" \
      "https://github.com/keanehatescoding/anticheat-arm64/archive/refs/tags/v$ver.tar.gz"
-   sum="$(sha256sum "/tmp/hypranticheat-$ver.tar.gz" | cut -d' ' -f1)"
+   sum="$(sha256sum "$tarball" | cut -d' ' -f1)"
+   [ "${#sum}" -eq 64 ] || { echo "bad checksum: '$sum'" >&2; exit 1; }
+   git checkout master && git pull --ff-only
+   git checkout -b "release/pin-v$ver-checksum"
    sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" packaging/aur/PKGBUILD
    sed -i "s/^\tsha256sums = .*/\tsha256sums = $sum/" packaging/aur/.SRCINFO
-   git commit -am "release: pin v$ver tarball checksum in in-repo AUR copy" && git push
+   git commit -am "release: pin v$ver tarball checksum in in-repo AUR copy"
+   git push -u origin "release/pin-v$ver-checksum"
+   # then open a PR into master and merge it once required checks pass
    ```
+
+   `master` is protected by the `protect-master` ruleset (pull request
+   required, required status checks, signed commits, linear history), so
+   this lands through a pull request like any other change, never a direct
+   push. **Squash-merge** it so GitHub creates (and signs) the commit on
+   `master`; a rebase merge would keep your original, possibly unsigned,
+   commit and be rejected. Do this before merging any other PR, because
+   every PR's CI fails on the SKIP guard until it lands.
 
    This is deliberately a separate commit *after* the tag — the tag
    itself stays exactly as tagged. Never point `source=` at a local or

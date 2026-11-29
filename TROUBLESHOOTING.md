@@ -122,7 +122,7 @@ So in the state this project ships in:
 
   ```sh
   dkms status -m anticheat \
-    | sed -n 's/^anticheat\/\([^,:]*\).*/\1/p' \
+    | sed -n 's/^anticheat[\/,] *\([^,:[:space:]]*\).*/\1/p' \
     | sort -u \
     | while read -r v; do sudo dkms remove -m anticheat -v "$v" --all; done
   ```
