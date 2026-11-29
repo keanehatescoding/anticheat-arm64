@@ -118,7 +118,19 @@ where the relevant code lives:
   `--check-implicit-layers` are heuristic environment/manifest signals
   for a human to correlate, not verdicts — a sufficiently disguised
   layer (named to blend into the allowlist) or a preload library that
-  does nothing detectably wrong isn't flagged by name alone.
+  does nothing detectably wrong isn't flagged by name alone. The
+  environment read is also evadable by the target itself:
+  `/proc/<pid>/environ` is a live read of the process's own memory, not a
+  kernel-held copy, so a preloaded library's constructor can overwrite
+  its own `LD_PRELOAD=` entry before the first periodic check and the
+  check then finds nothing for the rest of the process's life (the CLI
+  prints "not set"; the periodic check stays silent)
+  (padding the launch environment past the 256 KiB read buffer instead
+  makes the check inconclusive; that is logged once per pid, never
+  reported as clean). A "not set" result is not proof of absence. Closing
+  this needs the exec-time environment captured from a source the process
+  can't rewrite, e.g. a bounded snapshot of the watched names in the exec
+  kretprobe (#111).
 - **Within-core-kernel-text redirects.** The syscall-integrity range
   check flags entries pointing outside `[_stext, _etext)` or into a
   module; a hook that redirects one core-kernel syscall handler to

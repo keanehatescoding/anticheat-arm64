@@ -3199,10 +3199,17 @@ static void anon_baseline_check(int pid, const char *comm, unsigned int count,
  * list are declared earlier (forward declarations before check_ld_preload)
  * since the CLI wrappers there need them at compile time too. */
 
-/* /proc/<pid>/environ is populated once at exec() and never updated by
- * the process's own later setenv() calls -- exactly what's wanted here:
- * this shows what the process launched with, not whatever it might
- * claim about itself at runtime. NUL-separated KEY=VALUE entries.
+/* /proc/<pid>/environ is a *live read* of the target's own memory between
+ * mm->env_start and mm->env_end: the initial environment block the kernel
+ * placed on the stack at exec(). Later setenv() calls don't touch that
+ * region (they build new strings elsewhere), so this normally shows what
+ * the process launched with -- but it is NOT a kernel-held copy and the
+ * process can overwrite the block directly. A preloaded library's
+ * constructor can memset() its own LD_PRELOAD= entry before the first
+ * periodic check runs, after which this finds no entry for the rest of
+ * the process's life: `scan --check-preload` then prints "not set" and the
+ * periodic check stays silent (#111). Treat a hit as a signal, never a
+ * not-found result as proof of absence. NUL-separated KEY=VALUE entries.
  *
  * Reads environ exactly once and checks every entry against all of
  * `vars` in the same pass (rather than making callers re-open/re-read
@@ -3332,11 +3339,14 @@ static int ac_read_ld_preload(int pid, char *out, size_t outsz)
  * (AC_VK_LAYER_ENV_VARS itself is declared earlier, alongside
  * struct ac_environ_query, for the same forward-declaration reason.) */
 
-/* Warn at most once per pid -- environ is static for the process's
- * lifetime, so re-checking every cycle would either always re-find
- * nothing or always re-find the same value; neither is worth repeating
- * in the log every cycle forever. Same in_use/pid slot-tracking pattern
- * as g_anon_baseline above. */
+/* Warn at most once per pid -- the initial environment block normally
+ * doesn't change over the process's lifetime, so re-checking every cycle
+ * would almost always re-find nothing or the same value; neither is worth
+ * repeating in the log every cycle forever. (Normally, not always: the
+ * process can rewrite the block itself, see ac_read_environ_vars() and
+ * #111 -- and no re-read can recover a value overwritten before the
+ * first one, so re-checking wouldn't help.) Same in_use/pid
+ * slot-tracking pattern as g_anon_baseline above. */
 struct ac_preload_warned {
     int                pid;
     unsigned long long starttime;       /* always known: callers bracket, see above */
@@ -3512,7 +3522,7 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%s): LD_PRELOAD=%s set at exec -- "
+        logmsg(LOG_WARNING, "pid %d (%s): LD_PRELOAD=%s observed in environment -- "
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
                "informational only, not a verdict on its own",
@@ -3634,7 +3644,7 @@ static void check_vk_layers_periodic(void)
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             if (!vars[j].found)
                 continue;
-            logmsg(LOG_WARNING, "pid %d (%s): %s=%s set at exec -- "
+            logmsg(LOG_WARNING, "pid %d (%s): %s=%s observed in environment -- "
                    "common for legitimate overlay tools (MangoHud) as well "
                    "as Vulkan-layer-based hooking; informational only, not "
                    "a verdict on its own",
@@ -4414,7 +4424,8 @@ static int check_implicit_layers(int pid)
 }
 
 /* Periodic counterpart. Unlike the environ-based checks (LD_PRELOAD,
- * VK layer env vars), which read something fixed at exec() time,
+ * VK layer env vars), which read the initial environment block (normally
+ * unchanged after exec(), though the process can rewrite it, #111),
  * manifest files live on disk and can change while a session is
  * running -- so this re-scans every cycle rather than checking once per
  * pid, but only ever warns when an unrecognized (name, library_path) pair appears

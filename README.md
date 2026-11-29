@@ -222,8 +222,10 @@ it also checks each newly-protected process's `LD_PRELOAD`
 (`check_ld_preload_periodic()`) and Vulkan-layer-activation environment
 variables (`check_vk_layers_periodic()`) — see below; unlike the other
 periodic checks these warn **at most once per pid**, since
-`/proc/<pid>/environ` is fixed at `exec()` time and re-warning about the
-same unchanging values every cycle forever would be pure noise. Every
+`/proc/<pid>/environ` normally holds the same values for the process's
+whole life and re-warning about them every cycle forever would be pure
+noise (the process can rewrite it itself — see the evasion note in the
+"LD_PRELOAD and Vulkan-layer detection" section below). Every
 30 s (override via `AC_IMPLICIT_LAYER_CHECK_INTERVAL`) it also re-scans
 each protected process's *implicit* Vulkan layer manifests
 (`check_implicit_layers_periodic()`) — see below; this one re-checks every
@@ -366,10 +368,11 @@ against a real loaded module, for each of Vulkan, GLX/OpenGL, and EGL.
 
 `scan --pid N --check-preload` and `scan --pid N --check-vklayers` both
 read a process's `/proc/<pid>/environ` for specific variables and report
-them if set. Together these close the two documented render-hook blind
-spots above: a cheat that intercepts `vkQueuePresentKHR` via library
-interposition or a Vulkan layer, rather than inline-patching bytes, never
-shows up in the render-hook check, since neither ever touches the target
+them if set. Together these give a heuristic signal for the two
+documented render-hook blind spots above (not a guarantee: the target can
+overwrite its own environment block, see below): a cheat that intercepts
+`vkQueuePresentKHR` via library interposition or a Vulkan layer, rather
+than inline-patching bytes, never shows up in the render-hook check, since neither ever touches the target
 function's actual code — but both require setting something in the
 process's environment to get loaded in the first place, with one
 exception, closed separately below: an *implicit* Vulkan layer needs no
@@ -385,10 +388,21 @@ discoverable at all) — both share one internal primitive
 candidate name in the same pass, rather than reopening the file per
 variable.
 
-`environ` is read directly rather than trusted from anywhere the process
-itself could have relabeled at runtime: it's populated once by the kernel
-at `exec()` and never updated by the process's own later `setenv()`
-calls, so this reflects what the process actually launched with.
+`environ` is read from `/proc/<pid>/environ` rather than from anything
+the process reports about itself: that is the initial environment block
+the kernel placed at `exec()`, and the process's own later `setenv()`
+calls don't rewrite it, so it normally reflects what the process launched
+with. **It is a live read of the target's memory, not a kernel-held
+copy**, so it can be evaded: a preloaded library's constructor can
+overwrite its own `LD_PRELOAD=` string before the first periodic check
+(default 10 s) and the check then finds nothing for the rest of the
+process's life (`scan --check-preload` prints "not set"; the periodic
+check stays silent); padding the launch environment past the 256 KiB read
+buffer makes the check inconclusive (logged once per pid, never reported
+as clean). A "not set" result is therefore not proof of absence. Reading
+the exec-time environment from a source the process can't rewrite (a
+snapshot of the watched names in the module's exec kretprobe) would close
+this and is tracked in #111.
 
 **Deliberately heuristics, not verdicts.** `MangoHud`, `gamemode`,
 `gamescope`, and plenty of other completely legitimate tools use both
