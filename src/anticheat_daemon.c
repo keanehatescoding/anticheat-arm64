@@ -3199,10 +3199,16 @@ static void anon_baseline_check(int pid, const char *comm, unsigned int count,
  * list are declared earlier (forward declarations before check_ld_preload)
  * since the CLI wrappers there need them at compile time too. */
 
-/* /proc/<pid>/environ is populated once at exec() and never updated by
- * the process's own later setenv() calls -- exactly what's wanted here:
- * this shows what the process launched with, not whatever it might
- * claim about itself at runtime. NUL-separated KEY=VALUE entries.
+/* /proc/<pid>/environ is a *live read* of the target's own memory between
+ * mm->env_start and mm->env_end: the initial environment block the kernel
+ * placed on the stack at exec(). Later setenv() calls don't touch that
+ * region (they build new strings elsewhere), so this normally shows what
+ * the process launched with -- but it is NOT a kernel-held copy and the
+ * process can overwrite the block directly. A preloaded library's
+ * constructor can memset() its own LD_PRELOAD= entry before the first
+ * periodic check runs, after which this reports "not set" for the rest of
+ * the process's life (#111). Treat a hit as a signal, never a not-set
+ * result as proof of absence. NUL-separated KEY=VALUE entries.
  *
  * Reads environ exactly once and checks every entry against all of
  * `vars` in the same pass (rather than making callers re-open/re-read
@@ -3332,11 +3338,14 @@ static int ac_read_ld_preload(int pid, char *out, size_t outsz)
  * (AC_VK_LAYER_ENV_VARS itself is declared earlier, alongside
  * struct ac_environ_query, for the same forward-declaration reason.) */
 
-/* Warn at most once per pid -- environ is static for the process's
- * lifetime, so re-checking every cycle would either always re-find
- * nothing or always re-find the same value; neither is worth repeating
- * in the log every cycle forever. Same in_use/pid slot-tracking pattern
- * as g_anon_baseline above. */
+/* Warn at most once per pid -- the initial environment block normally
+ * doesn't change over the process's lifetime, so re-checking every cycle
+ * would almost always re-find nothing or the same value; neither is worth
+ * repeating in the log every cycle forever. (Normally, not always: the
+ * process can rewrite the block itself, see ac_read_environ_vars() and
+ * #111 -- and no re-read can recover a value overwritten before the
+ * first one, so re-checking wouldn't help.) Same in_use/pid
+ * slot-tracking pattern as g_anon_baseline above. */
 struct ac_preload_warned {
     int                pid;
     unsigned long long starttime;       /* always known: callers bracket, see above */
