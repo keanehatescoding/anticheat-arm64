@@ -379,6 +379,18 @@ else
     fail "report key on /banned should be 401 (got $CODE)"
 fi
 
+# 12a. /healthz is the one deliberately public route: readiness probes
+# carry no credentials and touch no state. Every other route 401s without
+# a key, so this is an explicit exception, not a hole in the auth model.
+HEALTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/healthz")
+HEALTH_OUT=$(curl -s "$BASE/healthz")
+if [ "$HEALTH_CODE" = "200" ] &&
+   printf '%s' "$HEALTH_OUT" | grep -q '"status": "ok"'; then
+    pass 'GET /healthz with no key -> 200 {"status": "ok"}'
+else
+    fail 'GET /healthz with no key should be 200 {"status": "ok"} (got '"$HEALTH_CODE: $HEALTH_OUT"')'
+fi
+
 # 13. reports listing shows the earlier report
 OUT=$(curl -s "$BASE/reports/$CID" -H "Authorization: Bearer $ADMIN_KEY")
 if printf '%s' "$OUT" | grep -q "syscall hook"; then
