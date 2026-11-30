@@ -342,6 +342,7 @@ ci:
 	./server/test_server.sh
 	python3 server/test_ratelimiter_unit.py
 	python3 server/test_request_framing_unit.py
+	python3 server/test_store_db_hygiene_unit.py
 	python3 server/test_store_retention_unit.py
 # A rebase, auto-fix commit, or artifact re-download can silently drop a
 # script's mode from 100755 to 100644 -- catch it here, in the same gate
