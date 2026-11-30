@@ -1517,8 +1517,10 @@ dbhyg_rc=0
 AC_SERVER_REPORT_KEY="$REPORT_KEY" AC_SERVER_ADMIN_KEY="$ADMIN_KEY" \
     timeout -k 2 10 python3 ./ac_server.py --port 18816 \
     --db "$DBHYG_TESTDIR/link.db" >"$DBHYG_TESTDIR/link.log" 2>&1 || dbhyg_rc=$?
-if [ "$dbhyg_rc" -eq 0 ] || [ "$dbhyg_rc" -eq 124 ] || [ "$dbhyg_rc" -eq 137 ]; then
+if [ "$dbhyg_rc" -ne 1 ]; then
     fail "server should refuse to start with a symlinked --db path (exit $dbhyg_rc)"
+elif grep -q 'Traceback' "$DBHYG_TESTDIR/link.log"; then
+    fail "server leaked a traceback for a symlinked --db path: $(cat "$DBHYG_TESTDIR/link.log")"
 elif grep -q 'is a symlink' "$DBHYG_TESTDIR/link.log"; then
     pass "server refuses to start with a symlinked --db path"
 else
@@ -1530,8 +1532,10 @@ dbhyg_rc=0
 AC_SERVER_REPORT_KEY="$REPORT_KEY" AC_SERVER_ADMIN_KEY="$ADMIN_KEY" \
     timeout -k 2 10 python3 ./ac_server.py --port 18817 \
     --db "$DBHYG_TESTDIR/future.db" >"$DBHYG_TESTDIR/future.log" 2>&1 || dbhyg_rc=$?
-if [ "$dbhyg_rc" -eq 0 ] || [ "$dbhyg_rc" -eq 124 ] || [ "$dbhyg_rc" -eq 137 ]; then
+if [ "$dbhyg_rc" -ne 1 ]; then
     fail "server should refuse to start with an unknown --db schema version (exit $dbhyg_rc)"
+elif grep -q 'Traceback' "$DBHYG_TESTDIR/future.log"; then
+    fail "server leaked a traceback for an unknown --db schema version: $(cat "$DBHYG_TESTDIR/future.log")"
 elif grep -q 'schema version 99 unsupported' "$DBHYG_TESTDIR/future.log"; then
     pass "server refuses to start with an unknown --db schema version"
 else
