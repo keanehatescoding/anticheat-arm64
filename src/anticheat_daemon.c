@@ -3265,12 +3265,25 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
             break;
         total += (size_t)n;
     }
+    /* If the buffer is exactly full, try one more zero-byte read to
+     * distinguish "environ exactly fits" from "environ was truncated". */
+    if (total == AC_ENVIRON_BUF - 1) {
+        char dummy;
+        do {
+            n = read(fd, &dummy, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0)
+            truncated = 1;
+        else
+            truncated = 0;  /* n == 0 (EOF) or n < 0 (error handled above) */
+    } else {
+        truncated = 0;  /* We exited due to EOF before filling the buffer */
+    }
     close(fd);
     if (total == 0) {
         free(buf);
         return 0;
     }
-    truncated = (total >= AC_ENVIRON_BUF - 1);
     buf[total] = '\0';
 
     for (pos = 0; pos < total; ) {
