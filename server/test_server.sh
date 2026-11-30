@@ -1518,6 +1518,43 @@ badlk_case "an old lookup key is set without a current one" \
     "set without --lookup-key" AC_SERVER_LOOKUP_KEY_OLD=l
 rm -rf "$BADLK_TESTDIR"
 
+# DB-hygiene startup refusals: a symlinked --db path would redirect every
+# report/ban read+write (and the 0600 chmod) through the link, and an
+# unknown future schema version is not something this server understands.
+# Both must refuse to start fail-closed. Timeout bounds a wrongly accepted
+# config so the suite cannot hang here.
+DBHYG_TESTDIR=$(mktemp -d /tmp/ac_dbhygiene_test.XXXXXX) || exit 1
+ln -sf "$DBHYG_TESTDIR/ac_server.db" "$DBHYG_TESTDIR/link.db"
+dbhyg_rc=0
+AC_SERVER_REPORT_KEY="$REPORT_KEY" AC_SERVER_ADMIN_KEY="$ADMIN_KEY" \
+    timeout -k 2 10 python3 ./ac_server.py --port 18816 \
+    --db "$DBHYG_TESTDIR/link.db" >"$DBHYG_TESTDIR/link.log" 2>&1 || dbhyg_rc=$?
+if [ "$dbhyg_rc" -ne 1 ]; then
+    fail "server should refuse to start with a symlinked --db path (exit $dbhyg_rc)"
+elif grep -q 'Traceback' "$DBHYG_TESTDIR/link.log"; then
+    fail "server leaked a traceback for a symlinked --db path: $(cat "$DBHYG_TESTDIR/link.log")"
+elif grep -q 'is a symlink' "$DBHYG_TESTDIR/link.log"; then
+    pass "server refuses to start with a symlinked --db path"
+else
+    fail "wrong refusal with a symlinked --db path: $(cat "$DBHYG_TESTDIR/link.log")"
+fi
+
+python3 -c "import sqlite3; c=sqlite3.connect('$DBHYG_TESTDIR/future.db'); c.execute('PRAGMA user_version=99'); c.commit(); c.close()"
+dbhyg_rc=0
+AC_SERVER_REPORT_KEY="$REPORT_KEY" AC_SERVER_ADMIN_KEY="$ADMIN_KEY" \
+    timeout -k 2 10 python3 ./ac_server.py --port 18817 \
+    --db "$DBHYG_TESTDIR/future.db" >"$DBHYG_TESTDIR/future.log" 2>&1 || dbhyg_rc=$?
+if [ "$dbhyg_rc" -ne 1 ]; then
+    fail "server should refuse to start with an unknown --db schema version (exit $dbhyg_rc)"
+elif grep -q 'Traceback' "$DBHYG_TESTDIR/future.log"; then
+    fail "server leaked a traceback for an unknown --db schema version: $(cat "$DBHYG_TESTDIR/future.log")"
+elif grep -q 'schema version 99 unsupported' "$DBHYG_TESTDIR/future.log"; then
+    pass "server refuses to start with an unknown --db schema version"
+else
+    fail "wrong refusal with an unknown schema: $(cat "$DBHYG_TESTDIR/future.log")"
+fi
+rm -rf "$DBHYG_TESTDIR"
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     printf '\033[1;32mALL SERVER TESTS PASSED\033[0m\n'
