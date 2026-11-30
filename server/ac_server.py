@@ -775,8 +775,6 @@ def make_handler(store, report_keys, admin_keys, rate_limiter, trust_proxy=False
             self._dispatch(self._do_GET)
 
         def _do_GET(self):
-            if self._rate_limited():
-                return
             # self.path is the raw request target: query string included,
             # percent-escapes undecoded. Split and decode it before taking
             # the client id, so /reports/<id>?limit=50 and /banned/agent%2E01
@@ -788,6 +786,15 @@ def make_handler(store, report_keys, admin_keys, rate_limiter, trust_proxy=False
                 path = urllib.parse.urlsplit(self.path).path
             except ValueError:
                 return self._send_json(400, {"error": "bad request"})
+            # /healthz is the one deliberately public route: readiness
+            # probes carry no credentials and touch no state, so it is
+            # dispatched before the per-IP rate limit to avoid a 429
+            # when the probe shares a source IP with heavy traffic.
+            # Every other route below goes through _call_with_auth().
+            if path == "/healthz":
+                return self._handle_healthz()
+            if self._rate_limited():
+                return
             if path.startswith("/banned/"):
                 return self._call_with_auth(
                     banned_keys,
@@ -866,6 +873,10 @@ def make_handler(store, report_keys, admin_keys, rate_limiter, trust_proxy=False
                 return
             existed = store.unban(body["client_id"])
             self._send_json(200, {"ok": True, "was_banned": existed})
+
+        def _handle_healthz(self):
+            # Public readiness probe: no auth, no DB access, no state.
+            return self._send_json(200, {"status": "ok"})
 
         def _handle_banned(self, client_id):
             if not self._require_valid_client_id(client_id):
