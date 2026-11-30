@@ -530,6 +530,19 @@ class Store:
                 pass
         return conn
 
+    # The per-client cap trim runs under _write_lock on every insert, so
+    # it has to be cheap when there is nothing to evict. Find the id of
+    # the newest row over the cap -- OFFSET <cap> from the top, walked on
+    # idx_reports_client, which carries the rowid -- and delete at or
+    # below it. Under the cap the subquery is NULL and the DELETE matches
+    # nothing. The old `id NOT IN (... LIMIT ?)` shape kept the same rows
+    # but scanned the whole table per insert and could temp-sort it.
+    _TRIM_CLIENT_SQL = (
+        "DELETE FROM reports WHERE client_id = ? AND id <= ("
+        "SELECT id FROM reports WHERE client_id = ? "
+        "ORDER BY id DESC LIMIT 1 OFFSET ?)"
+    )
+
     def add_report(self, client_id, event_type, detail, client_ts, source_addr):
         with self._write_lock:
             conn = self._connect()
@@ -541,9 +554,7 @@ class Store:
                 )
                 if self.max_reports_per_client:
                     conn.execute(
-                        "DELETE FROM reports WHERE client_id = ? AND id NOT IN ("
-                        "SELECT id FROM reports WHERE client_id = ? "
-                        "ORDER BY id DESC LIMIT ?)",
+                        self._TRIM_CLIENT_SQL,
                         (client_id, client_id, self.max_reports_per_client),
                     )
                 conn.commit()

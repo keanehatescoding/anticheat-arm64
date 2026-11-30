@@ -85,6 +85,52 @@ with tempfile.TemporaryDirectory() as tmp:
     )
 
 print()
+print("=== Store unit test: per-client trim query plan ===")
+print()
+
+with tempfile.TemporaryDirectory() as tmp:
+    # The cap trim runs on every insert, so its plan must stay an index
+    # lookup rather than a full-table scan or a temp sort. The old
+    # `id NOT IN (... LIMIT ?)` shape read the whole table per insert.
+    ROWS = 100000
+    cap = 1000
+    plan_db = str(pathlib.Path(tmp) / "plan.db")
+    ac_server.Store(plan_db, max_reports_per_client=cap)
+    conn = sqlite3.connect(plan_db)
+    try:
+        # Seed straight into the table: 500 clients x 200 rows keeps every
+        # client under its cap while the table sits at a realistic size.
+        conn.executemany(
+            "INSERT INTO reports (client_id, event_type, detail, client_ts, "
+            "received_at, source_addr) VALUES (?,?,?,?,?,?)",
+            (
+                (f"client-{i % 500}", "AC_EV_PTRACE", f"seed {i}", None, 0,
+                 "127.0.0.1")
+                for i in range(ROWS)
+            ),
+        )
+        conn.commit()
+
+        def has_bad_plan(sql, params):
+            plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            # Top-level (parent 0) SCAN visits every row; a temp B-tree
+            # sorts the whole candidate set before picking the cutoff.
+            return any(
+                (row[1] == 0 and row[3].startswith("SCAN"))
+                or row[3].startswith("USE TEMP B-TREE")
+                for row in plan
+            )
+
+        check(
+            "per-client trim neither full-scans nor temp-sorts the reports table",
+            not has_bad_plan(
+                ac_server.Store._TRIM_CLIENT_SQL, ("client-0", "client-0", cap)
+            ),
+        )
+    finally:
+        conn.close()
+
+print()
 if FAIL:
     print("\033[1;31mSOME STORE RETENTION UNIT TESTS FAILED\033[0m")
 else:
