@@ -7,7 +7,7 @@ pkgbase = hypranticheat
 	license = MIT
 	makedepends = dkms
 	source = hypranticheat-0.9.0.tar.gz::https://github.com/keanehatescoding/anticheat-arm64/archive/refs/tags/v0.9.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = bca164dd4d4f52046f7208f13674273868803693b139ba0680685565416f3458
 
 pkgname = hypranticheat
 	pkgdesc = Userspace daemon and CLI for a kernel-mode anticheat -- pairs with the companion DKMS package for the kernel module

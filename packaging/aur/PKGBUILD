@@ -26,7 +26,7 @@ makedepends=('dkms')
 # and `updpkgsums` (see RELEASING.md step 7) actually computes it,
 # instead of being a no-op against a VCS source.
 source=("$pkgbase-$pkgver.tar.gz::https://github.com/keanehatescoding/anticheat-arm64/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP') # placeholder until v${pkgver} is tagged upstream and `updpkgsums` can fetch it for real -- see RELEASING.md
+sha256sums=('bca164dd4d4f52046f7208f13674273868803693b139ba0680685565416f3458')
 
 build() {
     cd "$_reponame-$pkgver"
