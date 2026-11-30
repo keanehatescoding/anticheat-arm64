@@ -3274,8 +3274,13 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
         } while (n < 0 && errno == EINTR);
         if (n > 0)
             truncated = 1;
-        else
-            truncated = 0;  /* n == 0 (EOF) or n < 0 (error handled above) */
+        else if (n < 0) {
+            close(fd);
+            free(buf);
+            return -1;
+        } else {
+            truncated = 0;  /* n == 0: EOF, the environment exactly fits */
+        }
     } else {
         truncated = 0;  /* We exited due to EOF before filling the buffer */
     }
