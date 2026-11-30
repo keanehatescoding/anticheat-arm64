@@ -436,12 +436,18 @@ class Store:
         try:
             try:
                 cur_ver = probe.execute("PRAGMA user_version").fetchone()[0]
-            except Exception:
-                cur_ver = 0
+            except Exception as exc:
+                raise RuntimeError(
+                    "ac_server: --db schema version could not be read (%s) "
+                    "-- refusing to open it" % (exc,)
+                ) from exc
         finally:
             probe.close()
         if not isinstance(cur_ver, int):
-            cur_ver = 0
+            raise RuntimeError(
+                "ac_server: --db schema version is not an integer -- "
+                "refusing to open it"
+            )
         if cur_ver != 0 and cur_ver != self.SCHEMA_VERSION:
             raise RuntimeError(
                 "ac_server: --db schema version %d unsupported (this "
