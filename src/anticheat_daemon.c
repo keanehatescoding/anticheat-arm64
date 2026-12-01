@@ -3265,12 +3265,30 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
             break;
         total += (size_t)n;
     }
+    /* If the buffer is exactly full, try one more zero-byte read to
+     * distinguish "environ exactly fits" from "environ was truncated". */
+    if (total == AC_ENVIRON_BUF - 1) {
+        char dummy;
+        do {
+            n = read(fd, &dummy, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0)
+            truncated = 1;
+        else if (n < 0) {
+            close(fd);
+            free(buf);
+            return -1;
+        } else {
+            truncated = 0;  /* n == 0: EOF, the environment exactly fits */
+        }
+    } else {
+        truncated = 0;  /* We exited due to EOF before filling the buffer */
+    }
     close(fd);
     if (total == 0) {
         free(buf);
         return 0;
     }
-    truncated = (total >= AC_ENVIRON_BUF - 1);
     buf[total] = '\0';
 
     for (pos = 0; pos < total; ) {
@@ -3502,15 +3520,13 @@ static void check_ld_preload_periodic(void)
             int lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val));
 
             if (lrc < 0) {
-                if (errno == EMSGSIZE &&
-                    !environ_trunc_already_warned(pl.items[i].pid, st0,
+                if (!environ_trunc_already_warned(pl.items[i].pid, st0,
                                                   AC_ENVIRON_TRUNC_LD_PRELOAD) &&
                     proc_same_generation(pl.items[i].pid, st0)) {
                     logmsg(LOG_WARNING,
-                           "pid %d (%s): /proc/%d/environ exceeds %d bytes; "
-                           "LD_PRELOAD check inconclusive (not reported as clean)",
-                           pl.items[i].pid, pl.items[i].comm,
-                           pl.items[i].pid, AC_ENVIRON_BUF);
+                           "pid %d (%s): environ too large / unreadable, "
+                           "LD_PRELOAD check inconclusive",
+                           pl.items[i].pid, pl.items[i].comm);
                     environ_trunc_mark_warned(pl.items[i].pid, st0,
                                              AC_ENVIRON_TRUNC_LD_PRELOAD);
                 }
@@ -3624,15 +3640,13 @@ static void check_vk_layers_periodic(void)
         }
         if (ac_read_environ_vars(pl.items[i].pid, vars,
                                   AC_VK_LAYER_ENV_VARS_COUNT) < 0) {
-            if (errno == EMSGSIZE &&
-                !environ_trunc_already_warned(pl.items[i].pid, st0,
+            if (!environ_trunc_already_warned(pl.items[i].pid, st0,
                                               AC_ENVIRON_TRUNC_VK_LAYER) &&
                 proc_same_generation(pl.items[i].pid, st0)) {
                 logmsg(LOG_WARNING,
-                       "pid %d (%s): /proc/%d/environ exceeds %d bytes; "
-                       "Vulkan-layer environment check inconclusive (not reported as clean)",
-                       pl.items[i].pid, pl.items[i].comm,
-                       pl.items[i].pid, AC_ENVIRON_BUF);
+                       "pid %d (%s): environ too large / unreadable, "
+                       "Vulkan-layer check inconclusive",
+                       pl.items[i].pid, pl.items[i].comm);
                 environ_trunc_mark_warned(pl.items[i].pid, st0,
                                          AC_ENVIRON_TRUNC_VK_LAYER);
             }
