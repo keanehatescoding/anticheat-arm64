@@ -394,7 +394,13 @@ class Store:
         # spammy or misbehaving daemon has no limit on how much it can grow
         # the SQLite file, since `list_reports`'s LIMIT only bounds what a
         # query returns, not what accumulates on disk (#60). 0/None disables
-        # the cap.
+        # the cap. A negative value is never a valid cap: SQLite would
+        # treat the resulting OFFSET as 0 and the trim would delete every
+        # row for that client, so reject it instead of silently misbehaving.
+        if max_reports_per_client is not None and max_reports_per_client < 0:
+            raise ValueError(
+                "max_reports_per_client must be >= 0 (0 disables the cap)"
+            )
         self.max_reports_per_client = max_reports_per_client
         # The DB (and its -wal/-shm siblings, recreated on every checkpoint)
         # hold raw report detail text, source IPs, and ban reasons -- private
@@ -530,6 +536,19 @@ class Store:
                 pass
         return conn
 
+    # The per-client cap trim runs under _write_lock on every insert, so
+    # it has to be cheap when there is nothing to evict. Find the id of
+    # the newest row over the cap -- OFFSET <cap> from the top, walked on
+    # idx_reports_client, which carries the rowid -- and delete at or
+    # below it. Under the cap the subquery is NULL and the DELETE matches
+    # nothing. The old `id NOT IN (... LIMIT ?)` shape kept the same rows
+    # but scanned the whole table per insert and could temp-sort it.
+    _TRIM_CLIENT_SQL = (
+        "DELETE FROM reports WHERE client_id = ? AND id <= ("
+        "SELECT id FROM reports WHERE client_id = ? "
+        "ORDER BY id DESC LIMIT 1 OFFSET ?)"
+    )
+
     def add_report(self, client_id, event_type, detail, client_ts, source_addr):
         with self._write_lock:
             conn = self._connect()
@@ -541,9 +560,7 @@ class Store:
                 )
                 if self.max_reports_per_client:
                     conn.execute(
-                        "DELETE FROM reports WHERE client_id = ? AND id NOT IN ("
-                        "SELECT id FROM reports WHERE client_id = ? "
-                        "ORDER BY id DESC LIMIT ?)",
+                        self._TRIM_CLIENT_SQL,
                         (client_id, client_id, self.max_reports_per_client),
                     )
                 conn.commit()
