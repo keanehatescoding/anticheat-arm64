@@ -394,7 +394,13 @@ class Store:
         # spammy or misbehaving daemon has no limit on how much it can grow
         # the SQLite file, since `list_reports`'s LIMIT only bounds what a
         # query returns, not what accumulates on disk (#60). 0/None disables
-        # the cap.
+        # the cap. A negative value is never a valid cap: SQLite would
+        # treat the resulting OFFSET as 0 and the trim would delete every
+        # row for that client, so reject it instead of silently misbehaving.
+        if max_reports_per_client is not None and max_reports_per_client < 0:
+            raise ValueError(
+                "max_reports_per_client must be >= 0 (0 disables the cap)"
+            )
         self.max_reports_per_client = max_reports_per_client
         # The DB (and its -wal/-shm siblings, recreated on every checkpoint)
         # hold raw report detail text, source IPs, and ban reasons -- private

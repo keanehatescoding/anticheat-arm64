@@ -13,6 +13,7 @@ existing unit-test style (see test_ratelimiter_unit.py).
 """
 import importlib.util
 import pathlib
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -113,10 +114,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
         def has_bad_plan(sql, params):
             plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
-            # Top-level (parent 0) SCAN visits every row; a temp B-tree
-            # sorts the whole candidate set before picking the cutoff.
+            # A SCAN at any depth, including the cutoff subquery, visits
+            # every row. A temp B-tree sorts the whole candidate set.
             return any(
-                (row[1] == 0 and row[3].startswith("SCAN"))
+                row[3].startswith("SCAN")
                 or row[3].startswith("USE TEMP B-TREE")
                 for row in plan
             )
@@ -127,8 +128,33 @@ with tempfile.TemporaryDirectory() as tmp:
                 ac_server.Store._TRIM_CLIENT_SQL, ("client-0", "client-0", cap)
             ),
         )
+
+        # Negative control: force a full scan in the cutoff subquery and make
+        # sure the (corrected) guard catches it rather than passing silently.
+        not_indexed_sql = ac_server.Store._TRIM_CLIENT_SQL.replace(
+            "SELECT id FROM reports WHERE client_id = ?",
+            "SELECT id FROM reports NOT INDEXED WHERE client_id = ?",
+            1,
+        )
+        check(
+            "per-client trim guard flags a full scan in the cutoff subquery",
+            has_bad_plan(not_indexed_sql, ("client-0", "client-0", cap)),
+        )
     finally:
         conn.close()
+
+print()
+print("=== Store unit test: invalid cap values ===")
+print()
+
+_bad_tmp = tempfile.mkdtemp()
+try:
+    ac_server.Store(str(pathlib.Path(_bad_tmp) / "bad.db"), max_reports_per_client=-1)
+    check("negative max_reports_per_client is rejected", False)
+except ValueError:
+    check("negative max_reports_per_client is rejected", True)
+finally:
+    shutil.rmtree(_bad_tmp, ignore_errors=True)
 
 print()
 if FAIL:
