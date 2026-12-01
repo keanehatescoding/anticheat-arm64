@@ -233,6 +233,16 @@ ac-report-url-test: test/ac_report_url_test
 test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
 	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c src/sha256.c $(LDFLAGS)
 
+# ac_report() plaintext-key delivery guard test: remote plain-HTTP refusal,
+# exact "1" override, unix bypass, warn-once, no failure-state change, and
+# network stubbed at link time so no test credentials can be sent.
+ac-report-guard-test: test/ac_report_guard_test
+	./test/ac_report_guard_test
+
+test/ac_report_guard_test: test/ac_report_guard_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
+	$(CC) $(CFLAGS) -o $@ test/ac_report_guard_test.c src/sha256.c $(LDFLAGS) \
+		-Wl,--wrap=socket -Wl,--wrap=connect -Wl,--wrap=send -Wl,--wrap=sendto -Wl,--wrap=sendmsg
+
 # ac_report() report-path stall bounds unit test (#9): pulls
 # anticheat_daemon.c in directly and proves the shared absolute connect
 # budget measures remaining time correctly, the consecutive-failure
@@ -330,7 +340,7 @@ ci:
 	else \
 		echo "warning: aarch64-linux-gnu-gcc not installed -- skipping aarch64 cross-build (CI enforces it)"; \
 	fi
-	$(MAKE) CFLAGS="-O2 -Wall -Wextra -Werror" daemon mock baseline-test ac-report-status-test ac-report-url-test ac-report-cooldown-test daemon-limits-test daemon-reporting-test integrity-scan-test implicit-layer-baseline-test compat-ioctl-layout-test
+	$(MAKE) CFLAGS="-O2 -Wall -Wextra -Werror" daemon mock baseline-test ac-report-status-test ac-report-url-test ac-report-guard-test ac-report-cooldown-test daemon-limits-test daemon-reporting-test integrity-scan-test implicit-layer-baseline-test compat-ioctl-layout-test
 	./test/mock_test.sh
 	$(MAKE) CFLAGS="-O2 -Wall -Wextra -Werror" priv-drop-test render-hook-test mount-ns-test ioctl-fuzz
 # Dry run only -- against the mock, not a real kernel module: proves the
