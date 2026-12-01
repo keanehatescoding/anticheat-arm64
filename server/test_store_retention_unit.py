@@ -13,6 +13,7 @@ existing unit-test style (see test_ratelimiter_unit.py).
 """
 import importlib.util
 import pathlib
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -83,6 +84,77 @@ with tempfile.TemporaryDirectory() as tmp:
         "max_reports_per_client=0 disables the cap",
         row_count(uncapped_db, "no-cap-client") == 20,
     )
+
+print()
+print("=== Store unit test: per-client trim query plan ===")
+print()
+
+with tempfile.TemporaryDirectory() as tmp:
+    # The cap trim runs on every insert, so its plan must stay an index
+    # lookup rather than a full-table scan or a temp sort. The old
+    # `id NOT IN (... LIMIT ?)` shape read the whole table per insert.
+    ROWS = 100000
+    cap = 1000
+    plan_db = str(pathlib.Path(tmp) / "plan.db")
+    ac_server.Store(plan_db, max_reports_per_client=cap)
+    conn = sqlite3.connect(plan_db)
+    try:
+        # Seed straight into the table: 500 clients x 200 rows keeps every
+        # client under its cap while the table sits at a realistic size.
+        conn.executemany(
+            "INSERT INTO reports (client_id, event_type, detail, client_ts, "
+            "received_at, source_addr) VALUES (?,?,?,?,?,?)",
+            (
+                (f"client-{i % 500}", "AC_EV_PTRACE", f"seed {i}", None, 0,
+                 "127.0.0.1")
+                for i in range(ROWS)
+            ),
+        )
+        conn.commit()
+
+        def has_bad_plan(sql, params):
+            plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            # A SCAN at any depth, including the cutoff subquery, visits
+            # every row. A temp B-tree sorts the whole candidate set.
+            return any(
+                row[3].startswith("SCAN")
+                or row[3].startswith("USE TEMP B-TREE")
+                for row in plan
+            )
+
+        check(
+            "per-client trim neither full-scans nor temp-sorts the reports table",
+            not has_bad_plan(
+                ac_server.Store._TRIM_CLIENT_SQL, ("client-0", "client-0", cap)
+            ),
+        )
+
+        # Negative control: force a full scan in the cutoff subquery and make
+        # sure the (corrected) guard catches it rather than passing silently.
+        not_indexed_sql = ac_server.Store._TRIM_CLIENT_SQL.replace(
+            "SELECT id FROM reports WHERE client_id = ?",
+            "SELECT id FROM reports NOT INDEXED WHERE client_id = ?",
+            1,
+        )
+        check(
+            "per-client trim guard flags a full scan in the cutoff subquery",
+            has_bad_plan(not_indexed_sql, ("client-0", "client-0", cap)),
+        )
+    finally:
+        conn.close()
+
+print()
+print("=== Store unit test: invalid cap values ===")
+print()
+
+_bad_tmp = tempfile.mkdtemp()
+try:
+    ac_server.Store(str(pathlib.Path(_bad_tmp) / "bad.db"), max_reports_per_client=-1)
+    check("negative max_reports_per_client is rejected", False)
+except ValueError:
+    check("negative max_reports_per_client is rejected", True)
+finally:
+    shutil.rmtree(_bad_tmp, ignore_errors=True)
 
 print()
 if FAIL:
