@@ -3520,15 +3520,13 @@ static void check_ld_preload_periodic(void)
             int lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val));
 
             if (lrc < 0) {
-                if (errno == EMSGSIZE &&
-                    !environ_trunc_already_warned(pl.items[i].pid, st0,
+                if (!environ_trunc_already_warned(pl.items[i].pid, st0,
                                                   AC_ENVIRON_TRUNC_LD_PRELOAD) &&
                     proc_same_generation(pl.items[i].pid, st0)) {
                     logmsg(LOG_WARNING,
-                           "pid %d (%s): /proc/%d/environ exceeds %d bytes; "
-                           "LD_PRELOAD check inconclusive (not reported as clean)",
-                           pl.items[i].pid, pl.items[i].comm,
-                           pl.items[i].pid, AC_ENVIRON_BUF);
+                           "pid %d (%s): environ too large / unreadable, "
+                           "LD_PRELOAD check inconclusive",
+                           pl.items[i].pid, pl.items[i].comm);
                     environ_trunc_mark_warned(pl.items[i].pid, st0,
                                              AC_ENVIRON_TRUNC_LD_PRELOAD);
                 }
@@ -3642,15 +3640,13 @@ static void check_vk_layers_periodic(void)
         }
         if (ac_read_environ_vars(pl.items[i].pid, vars,
                                   AC_VK_LAYER_ENV_VARS_COUNT) < 0) {
-            if (errno == EMSGSIZE &&
-                !environ_trunc_already_warned(pl.items[i].pid, st0,
+            if (!environ_trunc_already_warned(pl.items[i].pid, st0,
                                               AC_ENVIRON_TRUNC_VK_LAYER) &&
                 proc_same_generation(pl.items[i].pid, st0)) {
                 logmsg(LOG_WARNING,
-                       "pid %d (%s): /proc/%d/environ exceeds %d bytes; "
-                       "Vulkan-layer environment check inconclusive (not reported as clean)",
-                       pl.items[i].pid, pl.items[i].comm,
-                       pl.items[i].pid, AC_ENVIRON_BUF);
+                       "pid %d (%s): environ too large / unreadable, "
+                       "Vulkan-layer check inconclusive",
+                       pl.items[i].pid, pl.items[i].comm);
                 environ_trunc_mark_warned(pl.items[i].pid, st0,
                                          AC_ENVIRON_TRUNC_VK_LAYER);
             }
