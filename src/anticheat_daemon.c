@@ -4952,6 +4952,10 @@ static int check_baselines_periodic(void)
 /* No TLS: this is plain HTTP, meant for a local/LAN deployment behind  */
 /* a reverse proxy that terminates TLS for anything reachable over an   */
 /* untrusted network. AC_REPORT_URL is either "host:port" (plain TCP,   */
+/* ... The daemon refuses to send AC_REPORT_KEY over plain HTTP to a    */
+/* non-loopback host unless AC_REPORT_ALLOW_PLAINTEXT=1 is set (see the */
+/* guard in ac_report()). Unix sockets and loopback destinations are    */
+/* always allowed.                                                      */
 /* no scheme) or "unix:///path/to/socket" (AF_UNIX SOCK_STREAM instead  */
 /* of a network socket -- the same HTTP/1.1 request framing goes out    */
 /* either way, ac_server.py just needs to be listening on that path via */
@@ -5546,6 +5550,13 @@ static struct timespec ac_report_cooldown_until = { 0, 0 };
  * the first message and suppress this path entirely from then on. */
 static int ac_report_req_too_large_warned = 0;
 
+/* Latch for the plaintext-key-over-HTTP guard: a non-loopback plain-TCP
+ * AC_REPORT_URL with AC_REPORT_KEY set is refused (delivery skipped) by
+ * default, since the bearer token would travel in cleartext. The operator
+ * must set AC_REPORT_ALLOW_PLAINTEXT=1 to opt in. Latched so the warning
+ * fires once instead of once per event. */
+static int ac_report_plaintext_warned = 0;
+
 /* Remaining milliseconds from now until deadline; <= 0 means expired.
  * Kept separate (instead of inline arithmetic at each call site) so the
  * clamping is unit-testable -- see test/ac_report_cooldown_test.c. */
@@ -5731,6 +5742,34 @@ static int ac_report_delivered(ssize_t n, int code, int have_headers)
  * section 7.2 require the port when it differs from the default, so
  * that multi-vhost servers routing by authority see "[::1]:9000"
  * rather than a bare "[::1]". */
+/* Returns 1 when `host` names a loopback address -- the only TCP
+ * destination over which sending AC_REPORT_KEY in plaintext is
+ * acceptable without an explicit opt-in. Recognizes the "localhost"
+ * name, IPv4 127.0.0.0/8 and IPv6 ::1. Kept separate so the guard
+ * below (and its unit test) can exercise it without a socket. */
+static int ac_report_host_is_loopback(const char *host)
+{
+    struct in_addr v4;
+    struct in6_addr v6;
+    static const unsigned char loopback6[16] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    };
+
+    if (!host || !*host)
+        return 0;
+    if (strcasecmp(host, "localhost") == 0)
+        return 1;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        if ((ntohl(v4.s_addr) & 0xFF000000U) == 0x7F000000U)
+            return 1;
+    }
+    if (inet_pton(AF_INET6, host, &v6) == 1) {
+        if (memcmp(v6.s6_addr, loopback6, sizeof(loopback6)) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static void ac_report_host_header(const struct ac_report_dest *dest,
                                   char *out, size_t outsz)
 {
@@ -5765,6 +5804,27 @@ static void ac_report(const char *event_type, const char *detail)
 
     if (ac_report_parse_url(url, &dest) != 0)
         return;   /* ac_report_parse_url() already logged what's wrong */
+
+    /* Plaintext-key guard: AC_REPORT_KEY is a bearer token. Sending it
+     * over plain HTTP to a non-loopback host exposes it on the network.
+     * Unix sockets (filesystem trust boundary) and loopback destinations
+     * are allowed; anything else requires an explicit opt-in via
+     * AC_REPORT_ALLOW_PLAINTEXT=1. Refuse delivery (skip) by default. */
+    if (!dest.is_unix && !ac_report_host_is_loopback(dest.host)) {
+        const char *override = getenv("AC_REPORT_ALLOW_PLAINTEXT");
+
+        if (!override || strcmp(override, "1") != 0) {
+            if (!ac_report_plaintext_warned) {
+                ac_report_plaintext_warned = 1;
+                fprintf(stderr,
+                        "ac_report: refusing to send AC_REPORT_KEY over "
+                        "plain HTTP to non-loopback host '%s' "
+                        "(set AC_REPORT_ALLOW_PLAINTEXT=1 to override)\n",
+                        dest.host);
+            }
+            return;
+        }
+    }
 
     /* Issue #9: endpoint is in a known-down cooldown -- skip the network
      * entirely instead of stalling the monitor loop on another doomed
