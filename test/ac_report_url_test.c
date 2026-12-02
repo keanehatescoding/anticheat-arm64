@@ -332,6 +332,20 @@ int main(void)
         ac_report_cooldown_until.tv_nsec = 0;
     }
 
+    /* Plaintext-key guard: loopback destinations are always allowed. */
+    CHECK(ac_report_host_is_loopback("localhost") == 1,
+          "localhost is treated as loopback");
+    CHECK(ac_report_host_is_loopback("127.0.0.1") == 1,
+          "127.0.0.1 is treated as loopback");
+    CHECK(ac_report_host_is_loopback("127.42.0.7") == 1,
+          "127.0.0.0/8 is treated as loopback");
+    CHECK(ac_report_host_is_loopback("::1") == 1,
+          "::1 is treated as loopback");
+    CHECK(ac_report_host_is_loopback("example.com") == 0,
+          "a remote hostname is not loopback");
+    CHECK(ac_report_host_is_loopback("8.8.8.8") == 0,
+          "a remote IPv4 is not loopback");
+
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
