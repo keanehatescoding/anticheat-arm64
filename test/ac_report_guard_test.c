@@ -177,6 +177,12 @@ int main(void)
                capbuf, sizeof(capbuf));
     CHECK(strstr(capbuf, "refusing to send AC_REPORT_KEY") == NULL,
           "AC_REPORT_ALLOW_PLAINTEXT=1 overrides the refusal");
+    /* absence of a refusal message does not establish acceptance:
+     * prove the permitted case proceeded past the guard. With the
+     * failing network stubs, consec_fail==1 means delivery was
+     * attempted and reached failure handling. */
+    CHECK(ac_report_consec_fail == 1,
+          "override case proceeds past the guard to delivery handling");
     CHECK(wrap_send_calls == 0,
           "even when permitted, no test credentials are sent externally");
 
@@ -209,6 +215,13 @@ int main(void)
                NULL, capbuf, sizeof(capbuf));
     CHECK(strstr(capbuf, "refusing to send AC_REPORT_KEY") == NULL,
           "unix-socket destination bypasses the plaintext-key guard");
+    /* positive progress: permitted, not silently dropped. With the
+     * failing network stubs, consec_fail==1 means delivery was
+     * attempted and reached failure handling. */
+    CHECK(ac_report_consec_fail == 1,
+          "unix-socket case proceeds past the guard to delivery handling");
+    CHECK(wrap_socket_calls == 1,
+          "unix-socket permitted path attempts socket creation once");
     CHECK(wrap_send_calls == 0,
           "unix-socket permitted path sends nothing when stubbed");
 
@@ -219,6 +232,13 @@ int main(void)
                capbuf, sizeof(capbuf));
     CHECK(strstr(capbuf, "refusing to send AC_REPORT_KEY") == NULL,
           "loopback destination is not refused");
+    /* positive progress: permitted, not silently dropped. With the
+     * failing network stubs, consec_fail==1 means delivery was
+     * attempted and reached failure handling. */
+    CHECK(ac_report_consec_fail == 1,
+          "loopback case proceeds past the guard to delivery handling");
+    CHECK(wrap_send_calls == 0,
+          "loopback permitted path sends nothing when stubbed");
 
     /* reset_report_state must leave no test pollution */
     reset_report_state();
