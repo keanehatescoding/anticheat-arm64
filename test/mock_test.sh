@@ -288,7 +288,7 @@ if printf '%s' "$mods_out" | grep -qE 'unlisted modules: [1-9]'; then
 elif printf '%s' "$mods_out" | grep -qF "unlisted modules: 0"; then
     pass "modules: /sys/module cross-check clean"
 elif printf '%s' "$mods_out" | grep -qF "result inconclusive"; then
-    pass "modules: /sys/module cross-check inconclusive (sysfs unavailable here)"
+    pass "modules: /sys/module cross-check inconclusive (sysfs unavailable or module list out of step)"
 else
     fail "modules: /sys/module cross-check produced no verdict"
 fi
