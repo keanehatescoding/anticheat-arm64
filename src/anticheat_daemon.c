@@ -6249,9 +6249,18 @@ static int cmd_start(int argc, char **argv)
     if (pid_file)
         pid_fd = pidfile_lock(pid_file);
     if (!foreground) {
+        /* open()'s mode is masked by the caller's umask, so a start from
+         * a shell with umask 077 would create the log 0600 even though
+         * README documents 0640. Clear the umask for just this open (we
+         * are single-threaded here, before any fork) so a newly created
+         * log always gets the documented mode; an existing file keeps
+         * whatever mode it already has. */
+        mode_t saved_umask = umask(0);
+
         log_fd = open(log_file,
                       O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
                       0640);
+        umask(saved_umask);
         if (log_fd < 0)
             die_open("log file", log_file);
     }

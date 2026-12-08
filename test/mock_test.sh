@@ -557,7 +557,9 @@ if [ "$rc" -eq 0 ]; then pass "start: stale unlocked pid file reused"; else fail
 # (AC_MOCK_ATTACK gives it a PTRACE-DENIED event to write there).
 bg_pidfile="$AC_RUNDIR/bg.pid"
 bg_log="$AC_RUNDIR/bg.log"
-out=$(env AC_MOCK_ATTACK=1 AC_LOG_FILE="$bg_log" ./anticheat start --pid-file "$bg_pidfile" 2>&1)
+# umask 077: the daemon must still create the log 0640 (README), not
+# inherit a restrictive umask -- pin it rather than depend on the host's.
+out=$(umask 077; env AC_MOCK_ATTACK=1 AC_LOG_FILE="$bg_log" ./anticheat start --pid-file "$bg_pidfile" 2>&1)
 rc=$?
 bg_pid=$(printf '%s' "$out" | sed -n 's/.*started (pid \([0-9]*\)).*/\1/p')
 if [ "$rc" -eq 0 ] && [ -n "$bg_pid" ] && [ "$(cat "$bg_pidfile" 2>/dev/null)" = "$bg_pid" ]; then
