@@ -182,8 +182,8 @@ static void print_event(const struct ac_event *e)
     char ts[32];
 
     strftime(ts, sizeof(ts), "%H:%M:%S", localtime(&t));
-    printf("%s [%s] pid=%d comm=%s %s\n",
-           ts, ev_type_str(e->type), e->pid, e->comm, e->data);
+    printf("%s [%s] pid=%d comm=%.*s %s\n",
+           ts, ev_type_str(e->type), e->pid, AC_MAX_COMM, e->comm, e->data);
     fflush(stdout);
 }
 
@@ -638,8 +638,9 @@ static int cmd_list(void)
                 pl.count, AC_MAX_PROTS);
     printf("%u protected process(es):\n", n);
     for (i = 0; i < n; i++)
-        printf("  pid %-8d %-16s jit=%s\n", pl.items[i].pid,
-               pl.items[i].comm, pl.items[i].jit_allowed ? "yes" : "no");
+        printf("  pid %-8d %-16.*s jit=%s\n", pl.items[i].pid,
+               AC_MAX_COMM, pl.items[i].comm,
+               pl.items[i].jit_allowed ? "yes" : "no");
     ac_close();
     return 0;
 }
@@ -1736,12 +1737,19 @@ static void renderhook_clear_warned(int pid, unsigned int api)
 static void check_render_hooks_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i, j;
+    unsigned int i, j, reported;
+    int clamped = 0;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
-    pl.count = ac_clamp_prot_count(pl.count, NULL);
+    reported = pl.count;
+    pl.count = ac_clamp_prot_count(reported, &clamped);
+    if (clamped)
+        logmsg(LOG_WARNING,
+               "LIST_PROTECTED count %u exceeds max %u in render-hook check; "
+               "clamping (module/daemon mismatch?)",
+               reported, AC_MAX_PROTS);
     renderhook_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         int statuses[AC_RENDER_APIS_COUNT];
@@ -1764,11 +1772,11 @@ static void check_render_hooks_periodic(void)
                 if (renderhook_already_warned(pl.items[i].pid, st0, j))
                     continue;   /* rising edge already reported for this
                                  * (pid, generation, api) */
-                logmsg(LOG_CRIT, "pid %d (%s): render hook detected in %s "
+                logmsg(LOG_CRIT, "pid %d (%.*s): render hook detected in %s "
                            "(%s differs from a freshly-loaded reference copy -- "
                            "possible ESP/overlay/render hijack)",
-                           pl.items[i].pid, pl.items[i].comm, libpaths[j],
-                           AC_RENDER_APIS[j].symbol);
+                           pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                           libpaths[j], AC_RENDER_APIS[j].symbol);
                 renderhook_mark_warned(pl.items[i].pid, st0, j);
             } else if (statuses[j] == 0) {
                 renderhook_clear_warned(pl.items[i].pid, j);
@@ -3526,12 +3534,19 @@ static void environ_trunc_mark_warned(int pid, unsigned long long st0,
 static void check_ld_preload_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i;
+    unsigned int i, reported;
+    int clamped = 0;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
-    pl.count = ac_clamp_prot_count(pl.count, NULL);
+    reported = pl.count;
+    pl.count = ac_clamp_prot_count(reported, &clamped);
+    if (clamped)
+        logmsg(LOG_WARNING,
+               "LIST_PROTECTED count %u exceeds max %u in LD_PRELOAD check; "
+               "clamping (module/daemon mismatch?)",
+               reported, AC_MAX_PROTS);
     preload_warned_forget_stale(&pl);
     environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
@@ -3550,9 +3565,9 @@ static void check_ld_preload_periodic(void)
                                                   AC_ENVIRON_TRUNC_LD_PRELOAD) &&
                     proc_same_generation(pl.items[i].pid, st0)) {
                     logmsg(LOG_WARNING,
-                           "pid %d (%s): environ too large / unreadable, "
+                           "pid %d (%.*s): environ too large / unreadable, "
                            "LD_PRELOAD check inconclusive",
-                           pl.items[i].pid, pl.items[i].comm);
+                           pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
                     environ_trunc_mark_warned(pl.items[i].pid, st0,
                                              AC_ENVIRON_TRUNC_LD_PRELOAD);
                 }
@@ -3564,11 +3579,11 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%s): LD_PRELOAD=%s observed in environment -- "
+        logmsg(LOG_WARNING, "pid %d (%.*s): LD_PRELOAD=%s observed in environment -- "
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
                "informational only, not a verdict on its own",
-               pl.items[i].pid, pl.items[i].comm, val);
+               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm, val);
         preload_mark_warned(pl.items[i].pid, st0);
     }
 }
@@ -3645,12 +3660,19 @@ static void vklayer_mark_warned(int pid, unsigned long long st0)
 static void check_vk_layers_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i, j;
+    unsigned int i, j, reported;
+    int clamped = 0;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
-    pl.count = ac_clamp_prot_count(pl.count, NULL);
+    reported = pl.count;
+    pl.count = ac_clamp_prot_count(reported, &clamped);
+    if (clamped)
+        logmsg(LOG_WARNING,
+               "LIST_PROTECTED count %u exceeds max %u in Vulkan-layer check; "
+               "clamping (module/daemon mismatch?)",
+               reported, AC_MAX_PROTS);
     vklayer_warned_forget_stale(&pl);
     environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
@@ -3671,9 +3693,9 @@ static void check_vk_layers_periodic(void)
                                               AC_ENVIRON_TRUNC_VK_LAYER) &&
                 proc_same_generation(pl.items[i].pid, st0)) {
                 logmsg(LOG_WARNING,
-                       "pid %d (%s): environ too large / unreadable, "
+                       "pid %d (%.*s): environ too large / unreadable, "
                        "Vulkan-layer check inconclusive",
-                       pl.items[i].pid, pl.items[i].comm);
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
                 environ_trunc_mark_warned(pl.items[i].pid, st0,
                                          AC_ENVIRON_TRUNC_VK_LAYER);
             }
@@ -3685,11 +3707,11 @@ static void check_vk_layers_periodic(void)
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             if (!vars[j].found)
                 continue;
-            logmsg(LOG_WARNING, "pid %d (%s): %s=%s observed in environment -- "
+            logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s observed in environment -- "
                    "common for legitimate overlay tools (MangoHud) as well "
                    "as Vulkan-layer-based hooking; informational only, not "
                    "a verdict on its own",
-                   pl.items[i].pid, pl.items[i].comm,
+                   pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
                    vars[j].name, vars[j].value);
         }
         vklayer_mark_warned(pl.items[i].pid, st0);
@@ -4555,12 +4577,19 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 static void check_implicit_layers_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i;
+    unsigned int i, reported;
+    int clamped = 0;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
-    pl.count = ac_clamp_prot_count(pl.count, NULL);
+    reported = pl.count;
+    pl.count = ac_clamp_prot_count(reported, &clamped);
+    if (clamped)
+        logmsg(LOG_WARNING,
+               "LIST_PROTECTED count %u exceeds max %u in implicit-layer check; "
+               "clamping (module/daemon mismatch?)",
+               reported, AC_MAX_PROTS);
     implicit_layer_baseline_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
@@ -4647,10 +4676,11 @@ static void check_implicit_layers_periodic(void)
             if (ac_implicit_ids_have_new(cur_ids, cur_n,
                                          g_implicit_layer_baseline[slot].ids,
                                          g_implicit_layer_baseline[slot].nunknown))
-                logmsg(LOG_WARNING, "pid %d (%s): %u unrecognized implicit Vulkan "
+                logmsg(LOG_WARNING, "pid %d (%.*s): %u unrecognized implicit Vulkan "
                        "layer(s) active (%s) -- not in the known-overlay "
                        "allowlist; informational only, not a verdict on its own",
-                       pl.items[i].pid, pl.items[i].comm, unknown, names);
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                       unknown, names);
         }
         g_implicit_layer_baseline[slot].count = unknown;
         ac_implicit_baseline_store(&g_implicit_layer_baseline[slot], cur_ids, cur_n);
@@ -4665,12 +4695,19 @@ static int ac_implicit_layer_check_interval(void)
 static int scan_protected_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i;
+    unsigned int i, reported;
+    int clamped = 0;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return -1;
-    pl.count = ac_clamp_prot_count(pl.count, NULL);
+    reported = pl.count;
+    pl.count = ac_clamp_prot_count(reported, &clamped);
+    if (clamped)
+        logmsg(LOG_WARNING,
+               "LIST_PROTECTED count %u exceeds max %u in protected scan; "
+               "clamping (module/daemon mismatch?)",
+               reported, AC_MAX_PROTS);
     anon_baseline_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_scan_begin b;
@@ -4688,8 +4725,9 @@ static int scan_protected_periodic(void)
                 continue;
             }
             if (b.rwx_count > 0)
-                logmsg(LOG_WARNING, "pid %d (%s): %u RWX mapping(s) present",
-                       pl.items[i].pid, pl.items[i].comm, b.rwx_count);
+                logmsg(LOG_WARNING, "pid %d (%.*s): %u RWX mapping(s) present",
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                       b.rwx_count);
             anon_baseline_check(pl.items[i].pid, pl.items[i].comm,
                                  b.anon_exec_count,
                                  pl.items[i].jit_allowed != 0, st0);
@@ -4829,12 +4867,19 @@ static void baseline_mismatch_clear_warned(int pid, const char *path,
 static int check_baselines_periodic(void)
 {
     struct ac_prot_list pl;
-    unsigned int i;
+    unsigned int i, reported;
+    int clamped = 0;
 
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return -1;
-    pl.count = ac_clamp_prot_count(pl.count, NULL);
+    reported = pl.count;
+    pl.count = ac_clamp_prot_count(reported, &clamped);
+    if (clamped)
+        logmsg(LOG_WARNING,
+               "LIST_PROTECTED count %u exceeds max %u in baseline check; "
+               "clamping (module/daemon mismatch?)",
+               reported, AC_MAX_PROTS);
     baseline_mismatch_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_scan_begin b;
@@ -4885,14 +4930,16 @@ static int check_baselines_periodic(void)
             if (!baseline_find_record(recs, n, vi->inode, vi->offset, size,
                                        bhex, &size_mismatch)) {
                 if (legacy)
-                    logmsg(LOG_WARNING, "pid %d (%s): legacy-format baseline"
+                    logmsg(LOG_WARNING, "pid %d (%.*s): legacy-format baseline"
                            " for %s -- run `scan --hash --save` to regenerate",
-                           pl.items[i].pid, pl.items[i].comm, vi->path);
+                           pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                           vi->path);
                 else if (size_mismatch)
-                    logmsg(LOG_WARNING, "pid %d (%s): baseline for %s was"
+                    logmsg(LOG_WARNING, "pid %d (%.*s): baseline for %s was"
                            " saved for a different mapping size (rebuilt or"
                            " remapped?) -- run `scan --hash --save` to regenerate",
-                           pl.items[i].pid, pl.items[i].comm, vi->path);
+                           pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                           vi->path);
                 continue; /* nothing (compatible) saved for this segment */
             }
 
@@ -4936,9 +4983,10 @@ static int check_baselines_periodic(void)
                                                      vi->offset))
                     continue;   /* rising edge already reported for this
                                  * (pid, generation, segment) */
-                logmsg(LOG_CRIT, "pid %d (%s): memory content of %s differs "
+                logmsg(LOG_CRIT, "pid %d (%.*s): memory content of %s differs "
                        "from saved baseline (possible runtime patching)",
-                       pl.items[i].pid, pl.items[i].comm, vi->path);
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                       vi->path);
                 baseline_mismatch_mark_warned(pl.items[i].pid, st0,
                                               vi->path, vi->inode,
                                               vi->offset);
