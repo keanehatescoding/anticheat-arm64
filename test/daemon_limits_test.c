@@ -119,6 +119,31 @@ int main(void)
               "UINT_MAX clamps instead of casting negative");
     }
 
+    /* ---- #166: ac_clamp_prot_count() ---- */
+    {
+        int clamped = -1;
+
+        CHECK(ac_clamp_prot_count(0, &clamped) == 0 && !clamped,
+              "prot count 0 passes through unclamped");
+        CHECK(ac_clamp_prot_count(1, &clamped) == 1 && !clamped,
+              "prot small count passes through unclamped");
+        CHECK(ac_clamp_prot_count(AC_MAX_PROTS, &clamped) == AC_MAX_PROTS &&
+                  !clamped,
+              "exactly AC_MAX_PROTS passes through unclamped");
+        CHECK(ac_clamp_prot_count(AC_MAX_PROTS + 1, &clamped) ==
+                  AC_MAX_PROTS && clamped,
+              "AC_MAX_PROTS+1 clamps and reports it");
+        CHECK(ac_clamp_prot_count((unsigned int)INT_MAX + 1u, &clamped) ==
+                  AC_MAX_PROTS && clamped,
+              "prot INT_MAX+1 clamps");
+        CHECK(ac_clamp_prot_count(UINT_MAX, &clamped) == AC_MAX_PROTS &&
+                  clamped,
+              "prot UINT_MAX clamps");
+        /* NULL flag is allowed (periodic call sites don't need it). */
+        CHECK(ac_clamp_prot_count(UINT_MAX, NULL) == AC_MAX_PROTS,
+              "prot clamp accepts NULL clamped flag");
+    }
+
     /* ---- #83: pid_of_comm() counts past `max` ---- */
     {
         char tmpdir[] = "/tmp/ac_daemon_limits_XXXXXX";
