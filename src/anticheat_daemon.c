@@ -603,17 +603,41 @@ static int cmd_unprotect(int argc, char **argv)
     return 0;
 }
 
+/* Clamp a module-supplied protected-process count to the pl.items[]
+ * array we actually own (issue #166). Same trust-boundary rationale as
+ * ac_clamp_event_count(): the in-tree kernel bounds it, but a
+ * stale/mismatched module can return count > AC_MAX_PROTS (or near
+ * UINT_MAX), which would make the daemon read past the stack object. */
+static unsigned int ac_clamp_prot_count(unsigned int count, int *clamped)
+{
+    if (count > AC_MAX_PROTS) {
+        if (clamped)
+            *clamped = 1;
+        return AC_MAX_PROTS;
+    }
+    if (clamped)
+        *clamped = 0;
+    return count;
+}
+
 static int cmd_list(void)
 {
     struct ac_prot_list pl;
-    unsigned int i;
+    unsigned int i, n;
+    int clamped = 0;
 
     ac_open();
     memset(&pl, 0, sizeof(pl));
     if (ioctl_ok(AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return 1;
-    printf("%u protected process(es):\n", pl.count);
-    for (i = 0; i < pl.count; i++)
+    n = ac_clamp_prot_count(pl.count, &clamped);
+    if (clamped)
+        fprintf(stderr,
+                "warning: LIST_PROTECTED count %u exceeds max %u; clamping "
+                "(module/daemon mismatch?)\n",
+                pl.count, AC_MAX_PROTS);
+    printf("%u protected process(es):\n", n);
+    for (i = 0; i < n; i++)
         printf("  pid %-8d %-16s jit=%s\n", pl.items[i].pid,
                pl.items[i].comm, pl.items[i].jit_allowed ? "yes" : "no");
     ac_close();
@@ -1717,6 +1741,7 @@ static void check_render_hooks_periodic(void)
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
+    pl.count = ac_clamp_prot_count(pl.count, NULL);
     renderhook_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         int statuses[AC_RENDER_APIS_COUNT];
@@ -3506,6 +3531,7 @@ static void check_ld_preload_periodic(void)
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
+    pl.count = ac_clamp_prot_count(pl.count, NULL);
     preload_warned_forget_stale(&pl);
     environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
@@ -3624,6 +3650,7 @@ static void check_vk_layers_periodic(void)
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
+    pl.count = ac_clamp_prot_count(pl.count, NULL);
     vklayer_warned_forget_stale(&pl);
     environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
@@ -4533,6 +4560,7 @@ static void check_implicit_layers_periodic(void)
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return;
+    pl.count = ac_clamp_prot_count(pl.count, NULL);
     implicit_layer_baseline_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
@@ -4642,6 +4670,7 @@ static int scan_protected_periodic(void)
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return -1;
+    pl.count = ac_clamp_prot_count(pl.count, NULL);
     anon_baseline_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_scan_begin b;
@@ -4805,6 +4834,7 @@ static int check_baselines_periodic(void)
     memset(&pl, 0, sizeof(pl));
     if (ioctl(dev_fd, AC_IOCTL_LIST_PROTECTED, &pl) < 0)
         return -1;
+    pl.count = ac_clamp_prot_count(pl.count, NULL);
     baseline_mismatch_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_scan_begin b;
