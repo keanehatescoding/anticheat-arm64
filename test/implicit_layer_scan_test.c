@@ -209,10 +209,18 @@ int main(void)
     }
 
     /* --- Long but legitimate XDG_DATA_DIRS (> 512 bytes). --- */
-    off = (size_t)snprintf(env_xdg, sizeof(env_xdg), "XDG_DATA_DIRS=");
-    for (i = 0; i < 40; i++)
-        off += (size_t)snprintf(env_xdg + off, sizeof(env_xdg) - off,
-                                "/nix/store/ac-test-nonexistent-%02d/share:", i);
+    /* Built with strncat-style appends (no snprintf-return arithmetic), so
+     * the offset can never run past the buffer. */
+    snprintf(env_xdg, sizeof(env_xdg), "XDG_DATA_DIRS=");
+    for (i = 0; i < 40; i++) {
+        char entry[64];
+
+        snprintf(entry, sizeof(entry),
+                 "/nix/store/ac-test-nonexistent-%02d/share:", i);
+        off = strlen(env_xdg);
+        snprintf(env_xdg + off, sizeof(env_xdg) - off, "%s", entry);
+    }
+    off = strlen(env_xdg);
     snprintf(env_xdg + off, sizeof(env_xdg) - off, "%s", xdg_root);
     CHECK(strlen(env_xdg) > 512, "XDG_DATA_DIRS fixture is over 512 bytes");
     {
@@ -238,8 +246,8 @@ int main(void)
     }
 
     /* --- Search-path variable too long to read in full. --- */
-    off = (size_t)snprintf(env_long, sizeof(env_long),
-                           "VK_ADD_IMPLICIT_LAYER_PATH=");
+    snprintf(env_long, sizeof(env_long), "VK_ADD_IMPLICIT_LAYER_PATH=");
+    off = strlen(env_long);
     while (off < sizeof(env_long) - 2)
         env_long[off++] = 'a';
     env_long[off] = '\0';
