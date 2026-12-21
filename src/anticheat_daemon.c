@@ -1799,7 +1799,10 @@ static int ac_render_hook_check_interval(void)
  * environment-based checks; forward declared here (plus the struct/data
  * the CLI wrappers below need at compile time) so cmd_scan doesn't need
  * that whole section moved above this one. */
-#define AC_ENVIRON_VAL_LEN 512
+/* Large enough for real path lists: XDG_DATA_DIRS on NixOS and some
+ * Flatpak/Steam-runtime setups routinely exceeds 512 bytes, and a value
+ * that doesn't fit makes the implicit-layer scan inconclusive (#171). */
+#define AC_ENVIRON_VAL_LEN 4096
 
 struct ac_environ_query {
     const char *name;                    /* variable name, no '=' */
@@ -1827,7 +1830,7 @@ static const char *const AC_VK_LAYER_ENV_VARS[] = {
 /* CLI-facing wrapper for `scan --check-preload`. */
 static int check_ld_preload(int pid)
 {
-    char val[512];
+    char val[AC_ENVIRON_VAL_LEN];
     int rc = ac_read_ld_preload(pid, val, sizeof(val));
 
     if (rc < 0) {
@@ -3465,14 +3468,18 @@ static void preload_mark_warned(int pid, unsigned long long st0)
 /* /proc/<pid>/environ larger than AC_ENVIRON_BUF is read as -1/EMSGSIZE.
  * The checks that depend on it can't prove a variable is absent, so the
  * result is inconclusive. Warn once per pid generation instead of silently
- * skipping every cycle (#111). */
+ * skipping every cycle (#111). The implicit-layer scan shares this table
+ * for its own "inconclusive" warning (#171), which is mostly
+ * environ-driven too. */
 static struct ac_preload_warned g_environ_trunc_warned[AC_MAX_PROTS];
 
-/* Oversized /proc/<pid>/environ affects both the LD_PRELOAD and the Vulkan
- * checks, and each must warn once per pid generation independently: a single
- * shared "warned" bit would let whichever check runs first suppress the other. */
-#define AC_ENVIRON_TRUNC_LD_PRELOAD 0x1u
-#define AC_ENVIRON_TRUNC_VK_LAYER   0x2u
+/* Oversized /proc/<pid>/environ affects the LD_PRELOAD, Vulkan and
+ * implicit-layer checks, and each must warn once per pid generation
+ * independently: a single shared "warned" bit would let whichever check
+ * runs first suppress the others. */
+#define AC_ENVIRON_TRUNC_LD_PRELOAD    0x1u
+#define AC_ENVIRON_TRUNC_VK_LAYER      0x2u
+#define AC_ENVIRON_TRUNC_IMPLICIT_LAYER 0x4u
 
 static void environ_trunc_warned_forget_stale(const struct ac_prot_list *pl)
 {
@@ -3550,7 +3557,7 @@ static void check_ld_preload_periodic(void)
     preload_warned_forget_stale(&pl);
     environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
-        char val[512];
+        char val[AC_ENVIRON_VAL_LEN];
         unsigned long long st0 = 0;
 
         if (proc_starttime(pl.items[i].pid, &st0) != 0)
@@ -3953,8 +3960,19 @@ static int ac_resolve_pid_home(int pid, char *home, size_t homesz)
  * manifest files named directly by VK_IMPLICIT_LAYER_PATH /
  * VK_ADD_IMPLICIT_LAYER_PATH (Vulkan-Loader v1.4.326 accepts file
  * entries there and handles them separately from directory entries). */
-/* Returns 0 for a clean scan (including "not a manifest") and -1 when a
- * manifest that looked readable could not actually be read. */
+/* Returns 0 for a clean scan (including "not a manifest") and -1 (reason
+ * in g_implicit_scan_why) when a manifest that looked readable could not
+ * actually be read, or when the layer table is already full. */
+/* Why the last ac_scan_active_implicit_layers() call returned -1, for the
+ * CLI and the periodic warning (#171). The daemon is single-threaded. */
+static const char *g_implicit_scan_why = "";
+
+static int ac_implicit_scan_fail(const char *why)
+{
+    g_implicit_scan_why = why;
+    return -1;
+}
+
 static int ac_scan_implicit_layer_file(const char *path,
                                        struct ac_implicit_layer *layers,
                                        unsigned int *count)
@@ -3965,18 +3983,26 @@ static int ac_scan_implicit_layer_file(const char *path,
     ssize_t n;
     struct ac_implicit_layer *layer;
 
-    if (*count >= AC_MAX_IMPLICIT_LAYERS)
-        return 0;
     fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0)
         return 0;
     if (fstat(fd, &st) != 0) {
         close(fd);
-        return -1;
+        return ac_implicit_scan_fail("a manifest could not be inspected");
     }
     if (!S_ISREG(st.st_mode)) {
         close(fd);
         return 0;
+    }
+    /* Checked only once a real manifest file is in hand: stopping silently
+     * at the cap would let a process bury its layer behind
+     * AC_MAX_IMPLICIT_LAYERS decoy manifests in a directory scanned
+     * earlier (its own ~/.config comes first), so a full table makes the
+     * scan inconclusive instead (#171). */
+    if (*count >= AC_MAX_IMPLICIT_LAYERS) {
+        close(fd);
+        return ac_implicit_scan_fail("more implicit-layer manifests than "
+                                     "the scan can hold");
     }
     {
         int fl = fcntl(fd, F_GETFL);
@@ -3986,13 +4012,14 @@ static int ac_scan_implicit_layer_file(const char *path,
     buf = malloc(AC_MANIFEST_MAX_BYTES);
     if (!buf) {
         close(fd);
-        return -1;
+        return ac_implicit_scan_fail("out of memory");
     }
     n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
     close(fd);
     if (n <= 0) {
         free(buf);
-        return n < 0 ? -1 : 0;
+        return n < 0 ? ac_implicit_scan_fail("a manifest could not be read")
+                     : 0;
     }
     buf[n] = '\0';
 
@@ -4032,13 +4059,20 @@ static int ac_scan_implicit_layer_dir(const char *dir,
 
     d = opendir(dir);
     if (!d) {
-        /* Optional directories are allowed to be missing; a directory that
-         * exists but cannot be read is a real scan failure. */
-        if (errno == ENOENT || errno == ENOTDIR)
+        /* Optional directories are allowed to be missing. ELOOP and
+         * ENAMETOOLONG are properties of the path itself, so the loader
+         * can't open it either and skips it: treating them as a scan
+         * failure would let a process list a self-referencing symlink in
+         * VK_ADD_IMPLICIT_LAYER_PATH and make the whole scan inconclusive
+         * while the loader still loads its real layer (#171). Anything
+         * else (EACCES, EMFILE, ENOMEM, ...) means *we* couldn't look,
+         * not that there is nothing there: that is a real scan failure. */
+        if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP ||
+            errno == ENAMETOOLONG)
             return 0;
-        return -1;
+        return ac_implicit_scan_fail("a layer directory could not be read");
     }
-    while (*count < AC_MAX_IMPLICIT_LAYERS && (de = readdir(d)) != NULL) {
+    while ((de = readdir(d)) != NULL) {
         char path[PATH_MAX];
         size_t namelen = strlen(de->d_name);
 
@@ -4179,7 +4213,7 @@ static int ac_add_implicit_scan_dir(char dirs[][PATH_MAX],
         if (strcmp(dirs[i], dir) == 0)
             return 0;
     if (*ndirs >= 256)
-        return -1;
+        return ac_implicit_scan_fail("too many layer search directories");
     snprintf(dirs[*ndirs], PATH_MAX, "%s", dir);
     (*ndirs)++;
     return 0;
@@ -4259,11 +4293,15 @@ static int ac_scan_active_implicit_layers(int pid,
      * makes the whole scan inconclusive rather than silently treating
      * unknown settings as absent: the periodic caller then keeps its
      * previous baseline instead of replacing it with a partial result. */
+    g_implicit_scan_why = "";
     if (ac_read_environ_vars(pid, q, 6) != 0)
-        return -1;
+        return ac_implicit_scan_fail(errno == EMSGSIZE ?
+                                     "environment too large to read in full" :
+                                     "environment could not be read");
     for (j = 0; j < 6; j++) {
         if (q[j].found && q[j].truncated)
-            return -1;
+            return ac_implicit_scan_fail("a layer search-path variable is "
+                                         "too long to read in full");
     }
     if (q[0].found) { have_xch = 1; snprintf(xdg_config_home, sizeof(xdg_config_home), "%s", q[0].value); }
     if (q[1].found) { have_xdh = 1; snprintf(xdg_data_home, sizeof(xdg_data_home), "%s", q[1].value); }
@@ -4359,9 +4397,12 @@ static int ac_scan_active_implicit_layers(int pid,
         memset(&aq, 0, sizeof(aq));
         aq.name = "VK_ADD_IMPLICIT_LAYER_PATH";
         if (ac_read_environ_vars(pid, &aq, 1) != 0)
-            return -1;
+            return ac_implicit_scan_fail(errno == EMSGSIZE ?
+                                         "environment too large to read in full" :
+                                         "environment could not be read");
         if (aq.found && aq.truncated)
-            return -1;
+            return ac_implicit_scan_fail("a layer search-path variable is "
+                                         "too long to read in full");
         if (aq.found && aq.value[0]) {
             /* Same as VK_IMPLICIT_LAYER_PATH: entries are manifest
              * directories used as-is (no implicit_layer.d suffix). */
@@ -4463,7 +4504,8 @@ static int check_implicit_layers(int pid)
     int i, unknown = 0;
 
     if (n < 0) {
-        printf("  Implicit Vulkan-layer check: could not determine active layers (inconclusive)\n");
+        printf("  Implicit Vulkan-layer check: could not determine active layers "
+               "(inconclusive: %s)\n", g_implicit_scan_why);
         return -1;
     }
     if (n == 0) {
@@ -4591,6 +4633,7 @@ static void check_implicit_layers_periodic(void)
                "clamping (module/daemon mismatch?)",
                reported, AC_MAX_PROTS);
     implicit_layer_baseline_forget_stale(&pl);
+    environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
         unsigned long long st0 = 0;
@@ -4605,8 +4648,25 @@ static void check_implicit_layers_periodic(void)
             continue;   /* gone before the scan; retry next period */
         n = ac_scan_active_implicit_layers(pl.items[i].pid, layers,
                                            AC_MAX_IMPLICIT_LAYERS);
-        if (n < 0)
+        if (n < 0) {
+            /* Never skip silently (#171): several causes are under the
+             * target's own control (its environment, its home directory),
+             * so a quiet `continue` would let it switch this check off for
+             * its whole lifetime. Warn once per pid generation, same as
+             * the environ-based checks; the baseline is left untouched. */
+            if (!environ_trunc_already_warned(pl.items[i].pid, st0,
+                                              AC_ENVIRON_TRUNC_IMPLICIT_LAYER) &&
+                proc_same_generation(pl.items[i].pid, st0)) {
+                logmsg(LOG_WARNING,
+                       "pid %d (%.*s): implicit Vulkan-layer check inconclusive "
+                       "(%s) -- unrecognized layers cannot be ruled out",
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                       g_implicit_scan_why);
+                environ_trunc_mark_warned(pl.items[i].pid, st0,
+                                         AC_ENVIRON_TRUNC_IMPLICIT_LAYER);
+            }
             continue;
+        }
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-scan: discard, retry next period */
         for (j = 0; j < (unsigned int)n; j++) {
