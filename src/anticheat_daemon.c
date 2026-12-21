@@ -1810,7 +1810,8 @@ struct ac_environ_query {
 
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars);
-static int ac_read_ld_preload(int pid, char *out, size_t outsz);
+static int ac_read_ld_preload(int pid, char *out, size_t outsz,
+                              int *incomplete);
 
 static const char *const AC_VK_LAYER_ENV_VARS[] = {
     "VK_INSTANCE_LAYERS",
@@ -1828,7 +1829,8 @@ static const char *const AC_VK_LAYER_ENV_VARS[] = {
 static int check_ld_preload(int pid)
 {
     char val[512];
-    int rc = ac_read_ld_preload(pid, val, sizeof(val));
+    int incomplete = 0;
+    int rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
 
     if (rc < 0) {
         printf("  LD_PRELOAD check: could not read /proc/%d/environ (%s)\n",
@@ -1839,10 +1841,10 @@ static int check_ld_preload(int pid)
         printf("  LD_PRELOAD check: not set\n");
         return 0;
     }
-    printf("  LD_PRELOAD check: %s\n"
+    printf("  LD_PRELOAD check: %s%s\n"
            "    (informational only -- also used by legitimate overlay/compat\n"
            "     tools like MangoHud, gamemode, gamescope; not a verdict)\n",
-           val);
+           val, incomplete ? " [value cut off]" : "");
     return 1;
 }
 
@@ -1871,7 +1873,8 @@ static int check_vk_layer_env(int pid)
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         if (!vars[i].found)
             continue;
-        printf("  Vulkan-layer check: %s=%s\n", vars[i].name, vars[i].value);
+        printf("  Vulkan-layer check: %s=%s%s\n", vars[i].name, vars[i].value,
+               vars[i].truncated ? " [value cut off]" : "");
         found_any = 1;
     }
     if (rc < 0 && !found_any)
@@ -3348,7 +3351,12 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
             if (!vars[i].found && entry_len > nlen &&
                 strncmp(entry, vars[i].name, nlen) == 0 && entry[nlen] == '=') {
                 snprintf(vars[i].value, sizeof(vars[i].value), "%s", entry + nlen + 1);
-                vars[i].truncated = (entry_len - nlen - 1) >= sizeof(vars[i].value);
+                /* A value is incomplete if it didn't fit value[], or if
+                 * the read limit cut this entry: then the NUL ending it is
+                 * the synthetic buf[total] terminator, not the real one, and
+                 * value is only a prefix (#172). */
+                vars[i].truncated = (entry_len - nlen - 1) >= sizeof(vars[i].value) ||
+                                    (truncated && pos + entry_len == total);
                 vars[i].found = 1;
             }
         }
@@ -3362,7 +3370,10 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     return 0;
 }
 
-static int ac_read_ld_preload(int pid, char *out, size_t outsz)
+/* *incomplete (if non-NULL) is set when a returned value is only a prefix
+ * of the real one: cut off by the read limit or by outsz. */
+static int ac_read_ld_preload(int pid, char *out, size_t outsz,
+                              int *incomplete)
 {
     struct ac_environ_query q;
     int rc;
@@ -3379,6 +3390,8 @@ static int ac_read_ld_preload(int pid, char *out, size_t outsz)
     if (!q.found)
         return 0;
     snprintf(out, outsz, "%s", q.value);
+    if (incomplete)
+        *incomplete = q.truncated || strlen(q.value) >= outsz;
     return 1;
 }
 
@@ -3563,13 +3576,15 @@ static void check_ld_preload_periodic(void)
     for (i = 0; i < pl.count; i++) {
         char val[512];
         unsigned long long st0 = 0;
+        int lrc, incomplete = 0;
 
         if (proc_starttime(pl.items[i].pid, &st0) != 0)
             continue;   /* gone before the check; retry next period */
         if (preload_already_warned(pl.items[i].pid, st0))
             continue;
         {
-            int lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val));
+            lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val),
+                                     &incomplete);
 
             if (lrc < 0) {
                 if (!environ_trunc_already_warned(pl.items[i].pid, st0,
@@ -3590,11 +3605,12 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%.*s): LD_PRELOAD=%s observed in environment -- "
+        logmsg(LOG_WARNING, "pid %d (%.*s): LD_PRELOAD=%s%s observed in environment -- "
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
                "informational only, not a verdict on its own",
-               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm, val);
+               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm, val,
+               incomplete ? " [value cut off]" : "");
         preload_mark_warned(pl.items[i].pid, st0);
     }
 }
@@ -3730,12 +3746,13 @@ static void check_vk_layers_periodic(void)
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             if (!vars[j].found)
                 continue;
-            logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s observed in environment -- "
+            logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s%s observed in environment -- "
                    "common for legitimate overlay tools (MangoHud) as well "
                    "as Vulkan-layer-based hooking; informational only, not "
                    "a verdict on its own",
                    pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                   vars[j].name, vars[j].value);
+                   vars[j].name, vars[j].value,
+                   vars[j].truncated ? " [value cut off]" : "");
         }
         vklayer_mark_warned(pl.items[i].pid, st0);
     }

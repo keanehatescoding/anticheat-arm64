@@ -8,6 +8,8 @@
  *    -1/EMSGSIZE.
  *  - a name that was NOT matched in a truncated read stays inconclusive
  *    (-1/EMSGSIZE), never a confident "not set".
+ *  - a value cut in half by the read limit is flagged as incomplete,
+ *    not reported as if it were the whole value.
  *  - a small environment still reads cleanly (0, found or not found).
  *
  * Each case execs /bin/sleep with a crafted environment and reads that
@@ -108,7 +110,7 @@ int main(void)
     struct ac_environ_query q[2];
     char val[512];
     pid_t pid;
-    int i, rc;
+    int i, rc, incomplete;
 
     for (i = 0; i < PAD_STRS; i++) {
         pads[i] = make_pad(i);
@@ -128,10 +130,12 @@ int main(void)
     pid = spawn_with_env(big_env);
     CHECK(pid > 0, "spawned a child with an oversized environment");
     if (pid > 0) {
-        rc = ac_read_ld_preload(pid, val, sizeof(val));
+        rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
         CHECK(rc == 1, "truncated environ: LD_PRELOAD hit is still reported");
         CHECK(rc == 1 && strcmp(val, "/nonexistent/ac-test-evil.so") == 0,
               "truncated environ: LD_PRELOAD value is intact");
+        CHECK(rc == 1 && !incomplete,
+              "truncated environ: a value read in full is not flagged");
 
         memset(q, 0, sizeof(q));
         q[0].name = "VK_INSTANCE_LAYERS";
@@ -157,20 +161,69 @@ int main(void)
     CHECK(pid > 0, "spawned a child with an oversized hit-free environment");
     if (pid > 0) {
         errno = 0;
-        rc = ac_read_ld_preload(pid, val, sizeof(val));
+        rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
         CHECK(rc == -1 && errno == EMSGSIZE,
               "truncated environ without LD_PRELOAD is inconclusive, "
               "not \"not set\"");
         reap(pid);
     }
 
+    /* --- Read limit falls inside the LD_PRELOAD value. --- */
+    {
+        /* Three pads put "LD_PRELOAD=" at CUT_AT bytes before the end of
+         * what ac_read_environ_vars() reads (AC_ENVIRON_BUF - 1); a fourth
+         * pad after it makes the environment overflow. Each pad is under
+         * the kernel's 128 KiB per-string limit. */
+        enum { CUT_AT = 20 };
+        size_t start = (AC_ENVIRON_BUF - 1) - CUT_AT;
+        size_t each = (start - 3) / 3;   /* string lengths, minus NULs */
+        size_t lens[3] = { each, each, (start - 3) - 2 * each };
+        char *cut_pads[3];
+        char *cut_env[6];
+        char expect[CUT_AT + 1];
+        const char *full = "LD_PRELOAD=/nonexistent/ac-test-cut-at-the-boundary.so";
+
+        for (i = 0; i < 3; i++) {
+            cut_pads[i] = malloc(lens[i] + 1);
+            if (!cut_pads[i]) {
+                fprintf(stderr, "FAIL: out of memory\n");
+                return 1;
+            }
+            memcpy(cut_pads[i], "AC_CUT=", 7);
+            memset(cut_pads[i] + 7, 'y', lens[i] - 7);
+            cut_pads[i][lens[i]] = '\0';
+            cut_env[i] = cut_pads[i];
+        }
+        cut_env[3] = (char *)full;
+        cut_env[4] = pads[0];
+        cut_env[5] = NULL;
+        /* What survives the cut: CUT_AT bytes of the entry, minus the name. */
+        snprintf(expect, sizeof(expect), "%.*s", CUT_AT, full);
+
+        pid = spawn_with_env(cut_env);
+        CHECK(pid > 0, "spawned a child whose LD_PRELOAD straddles the read limit");
+        if (pid > 0) {
+            incomplete = 0;
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+            CHECK(rc == 1 && strcmp(val, expect + strlen("LD_PRELOAD=")) == 0,
+                  "cut LD_PRELOAD: the prefix that was read is returned");
+            CHECK(rc == 1 && incomplete,
+                  "cut LD_PRELOAD: value is flagged as incomplete");
+            reap(pid);
+        }
+        for (i = 0; i < 3; i++)
+            free(cut_pads[i]);
+    }
+
     /* --- Small environment: clean read. --- */
     pid = spawn_with_env(small_env);
     CHECK(pid > 0, "spawned a child with a small environment");
     if (pid > 0) {
-        rc = ac_read_ld_preload(pid, val, sizeof(val));
+        rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
         CHECK(rc == 1 && strcmp(val, "/nonexistent/ac-test-small.so") == 0,
               "small environ: LD_PRELOAD found");
+        CHECK(rc == 1 && !incomplete,
+              "small environ: complete value is not flagged");
 
         memset(q, 0, sizeof(q));
         q[0].name = "VK_INSTANCE_LAYERS";
