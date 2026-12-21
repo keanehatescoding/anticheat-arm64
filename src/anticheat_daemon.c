@@ -1860,9 +1860,13 @@ static int check_vk_layer_env(int pid)
     }
     rc = ac_read_environ_vars(pid, vars, AC_VK_LAYER_ENV_VARS_COUNT);
     if (rc < 0) {
+        int saved_errno = errno;
+
         printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)\n",
-               pid, strerror(errno));
-        return -1;
+               pid, strerror(saved_errno));
+        /* A truncated read still reports what it matched (#172). */
+        if (saved_errno != EMSGSIZE)
+            return -1;
     }
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         if (!vars[i].found)
@@ -1870,6 +1874,8 @@ static int check_vk_layer_env(int pid)
         printf("  Vulkan-layer check: %s=%s\n", vars[i].name, vars[i].value);
         found_any = 1;
     }
+    if (rc < 0 && !found_any)
+        return -1;   /* truncated, nothing matched: inconclusive */
     if (!found_any) {
         printf("  Vulkan-layer check: no layer-activation environment variables set\n");
         return 0;
@@ -3250,11 +3256,12 @@ static void anon_baseline_check(int pid, const char *comm, unsigned int count,
  * whichever are present. Returns 0 on success (some or none may be
  * found; check vars[i].found individually), -1 if environ couldn't be
  * read at all or was too large to read in full before hitting
- * AC_ENVIRON_BUF -- in the latter case vars[i].found is only reliable
- * for names that were actually matched (a variable that would have
- * appeared past the truncation point is indistinguishable from one
- * that was never set, so treat -1 as inconclusive, never a confident
- * "not set"). errno is set on failure. */
+ * AC_ENVIRON_BUF. In the latter case errno is EMSGSIZE and vars[i] is
+ * still filled in for every name matched in the part that was read:
+ * those matches are reliable and callers must report them (#172), or
+ * padding the environment would hide them. Only a not-found name is
+ * inconclusive then (it may sit past the truncation point), never a
+ * confident "not set". errno is set on failure. */
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
@@ -3363,7 +3370,11 @@ static int ac_read_ld_preload(int pid, char *out, size_t outsz)
     memset(&q, 0, sizeof(q));
     q.name = "LD_PRELOAD";
     rc = ac_read_environ_vars(pid, &q, 1);
-    if (rc < 0)
+    /* A truncated read (EMSGSIZE) still reports names it matched in the
+     * part it did read, and those matches are reliable (#172): only a
+     * not-found result is inconclusive then. Without this a process could
+     * hide LD_PRELOAD by padding its environment past AC_ENVIRON_BUF. */
+    if (rc < 0 && !(errno == EMSGSIZE && q.found))
         return -1;
     if (!q.found)
         return 0;
@@ -3689,6 +3700,17 @@ static void check_vk_layers_periodic(void)
         }
         if (ac_read_environ_vars(pl.items[i].pid, vars,
                                   AC_VK_LAYER_ENV_VARS_COUNT) < 0) {
+            /* A truncated read (EMSGSIZE) still filled in every name it
+             * matched, and those matches are reliable (#172): report them
+             * below rather than letting environment padding hide them. The
+             * "inconclusive" warning still fires, since a name past the
+             * truncation point can't be ruled out. */
+            int partial = (errno == EMSGSIZE);
+            int any_found = 0;
+
+            for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++)
+                if (vars[j].found)
+                    any_found = 1;
             if (!environ_trunc_already_warned(pl.items[i].pid, st0,
                                               AC_ENVIRON_TRUNC_VK_LAYER) &&
                 proc_same_generation(pl.items[i].pid, st0)) {
@@ -3699,7 +3721,8 @@ static void check_vk_layers_periodic(void)
                 environ_trunc_mark_warned(pl.items[i].pid, st0,
                                          AC_ENVIRON_TRUNC_VK_LAYER);
             }
-            continue;
+            if (!(partial && any_found))
+                continue;
         }
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: vars may be another

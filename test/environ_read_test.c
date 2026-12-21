@@ -1,0 +1,193 @@
+/*
+ * environ_read_test.c -- regression tests for #172:
+ *
+ *  - when /proc/<pid>/environ is larger than AC_ENVIRON_BUF, a variable
+ *    matched in the part that was read is still reported:
+ *    ac_read_ld_preload() returns the LD_PRELOAD value instead of -1, and
+ *    ac_read_environ_vars() fills vars[].found/value alongside its
+ *    -1/EMSGSIZE.
+ *  - a name that was NOT matched in a truncated read stays inconclusive
+ *    (-1/EMSGSIZE), never a confident "not set".
+ *  - a small environment still reads cleanly (0, found or not found).
+ *
+ * Each case execs /bin/sleep with a crafted environment and reads that
+ * child's real /proc/<pid>/environ. Needs no module and no root.
+ *
+ * Pulls anticheat_daemon.c in as-is (renaming its main() out of the way)
+ * to test the real helpers, not duplicated copies.
+ *
+ * Build: make environ-read-test
+ */
+#define main ac_daemon_unused_main
+#include "../src/anticheat_daemon.c"
+#undef main
+
+#include <sys/wait.h>
+
+static int failures;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s\n", msg); \
+        failures++; \
+    } else { \
+        fprintf(stderr, "PASS: %s\n", msg); \
+    } \
+} while (0)
+
+/* Kernel MAX_ARG_STRLEN is 128 KiB per string, so pad with several
+ * strings that together exceed AC_ENVIRON_BUF. */
+#define PAD_STRS 3
+#define PAD_LEN  (100 * 1024)
+
+static char *make_pad(int idx)
+{
+    char *s = malloc(PAD_LEN + 16);
+    int off;
+
+    if (!s)
+        return NULL;
+    off = snprintf(s, 16, "AC_PAD%d=", idx);
+    memset(s + off, 'x', PAD_LEN);
+    s[off + PAD_LEN] = '\0';
+    return s;
+}
+
+/* Fork+exec /bin/sleep with exactly `envp`. Returns the child pid once it
+ * has exec'd (the CLOEXEC pipe closes on a successful exec), or -1. */
+static pid_t spawn_with_env(char *const envp[])
+{
+    int pfd[2];
+    pid_t pid;
+    char c;
+
+    if (pipe2(pfd, O_CLOEXEC) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        char *const argv[] = { "sleep", "30", NULL };
+        int devnull = open("/dev/null", O_WRONLY);
+
+        /* ld.so complains about the (nonexistent) LD_PRELOAD object. */
+        if (devnull >= 0)
+            dup2(devnull, STDERR_FILENO);
+        close(pfd[0]);
+        execve("/bin/sleep", argv, envp);
+        c = 1;
+        (void)!write(pfd[1], &c, 1);
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (read(pfd[0], &c, 1) != 0) {   /* exec failed */
+        close(pfd[0]);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    close(pfd[0]);
+    return pid;
+}
+
+static void reap(pid_t pid)
+{
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+}
+
+int main(void)
+{
+    char *pads[PAD_STRS];
+    char *big_env[PAD_STRS + 3];
+    char *small_env[] = { "LD_PRELOAD=/nonexistent/ac-test-small.so",
+                          "VK_INSTANCE_LAYERS=VK_LAYER_AC_TEST_SMALL", NULL };
+    char *big_nohit_env[PAD_STRS + 1];
+    struct ac_environ_query q[2];
+    char val[512];
+    pid_t pid;
+    int i, rc;
+
+    for (i = 0; i < PAD_STRS; i++) {
+        pads[i] = make_pad(i);
+        if (!pads[i]) {
+            fprintf(stderr, "FAIL: out of memory\n");
+            return 1;
+        }
+    }
+
+    /* --- Oversized environment, hits placed before the padding. --- */
+    big_env[0] = "LD_PRELOAD=/nonexistent/ac-test-evil.so";
+    big_env[1] = "VK_INSTANCE_LAYERS=VK_LAYER_AC_TEST_EVIL";
+    for (i = 0; i < PAD_STRS; i++)
+        big_env[2 + i] = pads[i];
+    big_env[2 + PAD_STRS] = NULL;
+
+    pid = spawn_with_env(big_env);
+    CHECK(pid > 0, "spawned a child with an oversized environment");
+    if (pid > 0) {
+        rc = ac_read_ld_preload(pid, val, sizeof(val));
+        CHECK(rc == 1, "truncated environ: LD_PRELOAD hit is still reported");
+        CHECK(rc == 1 && strcmp(val, "/nonexistent/ac-test-evil.so") == 0,
+              "truncated environ: LD_PRELOAD value is intact");
+
+        memset(q, 0, sizeof(q));
+        q[0].name = "VK_INSTANCE_LAYERS";
+        q[1].name = "VK_LAYER_PATH";   /* not set */
+        errno = 0;
+        rc = ac_read_environ_vars(pid, q, 2);
+        CHECK(rc == -1 && errno == EMSGSIZE,
+              "truncated environ: reader still signals EMSGSIZE");
+        CHECK(q[0].found &&
+              strcmp(q[0].value, "VK_LAYER_AC_TEST_EVIL") == 0,
+              "truncated environ: matched VK var is filled in");
+        CHECK(!q[1].found,
+              "truncated environ: unmatched VK var is not reported");
+        reap(pid);
+    }
+
+    /* --- Oversized environment, no hit: stays inconclusive. --- */
+    for (i = 0; i < PAD_STRS; i++)
+        big_nohit_env[i] = pads[i];
+    big_nohit_env[PAD_STRS] = NULL;
+
+    pid = spawn_with_env(big_nohit_env);
+    CHECK(pid > 0, "spawned a child with an oversized hit-free environment");
+    if (pid > 0) {
+        errno = 0;
+        rc = ac_read_ld_preload(pid, val, sizeof(val));
+        CHECK(rc == -1 && errno == EMSGSIZE,
+              "truncated environ without LD_PRELOAD is inconclusive, "
+              "not \"not set\"");
+        reap(pid);
+    }
+
+    /* --- Small environment: clean read. --- */
+    pid = spawn_with_env(small_env);
+    CHECK(pid > 0, "spawned a child with a small environment");
+    if (pid > 0) {
+        rc = ac_read_ld_preload(pid, val, sizeof(val));
+        CHECK(rc == 1 && strcmp(val, "/nonexistent/ac-test-small.so") == 0,
+              "small environ: LD_PRELOAD found");
+
+        memset(q, 0, sizeof(q));
+        q[0].name = "VK_INSTANCE_LAYERS";
+        q[1].name = "VK_LAYER_PATH";
+        rc = ac_read_environ_vars(pid, q, 2);
+        CHECK(rc == 0 && q[0].found && !q[1].found,
+              "small environ: complete read, set and unset vars correct");
+        reap(pid);
+    }
+
+    for (i = 0; i < PAD_STRS; i++)
+        free(pads[i]);
+
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    fprintf(stderr, "all checks passed\n");
+    return 0;
+}
