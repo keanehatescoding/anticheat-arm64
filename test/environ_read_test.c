@@ -9,7 +9,8 @@
  *  - a name that was NOT matched in a truncated read stays inconclusive
  *    (-1/EMSGSIZE), never a confident "not set".
  *  - a value cut in half by the read limit is flagged as incomplete,
- *    not reported as if it were the whole value.
+ *    not reported as if it were the whole value; one that ends exactly at
+ *    the limit is complete and is not flagged.
  *  - the "[value cut off]" marker survives logmsg()'s own length limit.
  *  - a small environment still reads cleanly (0, found or not found).
  *
@@ -242,6 +243,37 @@ int main(void)
                   "cut LD_PRELOAD: the prefix that was read is returned");
             CHECK(rc == 1 && incomplete,
                   "cut LD_PRELOAD: value is flagged as incomplete");
+            reap(pid);
+        }
+
+        /* An entry of exactly CUT_AT bytes: only its NUL is past the limit. */
+        cut_env[3] = (char *)"LD_PRELOAD=/ac-test.";
+        pid = spawn_with_env(cut_env);
+        CHECK(pid > 0 && strlen(cut_env[3]) == CUT_AT,
+              "spawned a child whose LD_PRELOAD ends at the read limit");
+        if (pid > 0) {
+            incomplete = 1;
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+            CHECK(rc == 1 && strcmp(val, "/ac-test.") == 0 && !incomplete,
+                  "LD_PRELOAD ending at the limit is complete, not flagged");
+            memset(q, 0, sizeof(q));
+            q[0].name = "LD_PRELOAD";
+            errno = 0;
+            rc = ac_read_environ_vars(pid, q, 1);
+            CHECK(rc == -1 && errno == EMSGSIZE,
+                  "the rest of that environment still reads as truncated");
+            reap(pid);
+        }
+
+        /* One byte longer: its last byte is past the limit. */
+        cut_env[3] = (char *)"LD_PRELOAD=/ac-test.s";
+        pid = spawn_with_env(cut_env);
+        CHECK(pid > 0, "spawned a child whose LD_PRELOAD is one byte over");
+        if (pid > 0) {
+            incomplete = 0;
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+            CHECK(rc == 1 && strcmp(val, "/ac-test.") == 0 && incomplete,
+                  "LD_PRELOAD one byte over the limit is flagged");
             reap(pid);
         }
         for (i = 0; i < 3; i++)

@@ -3279,6 +3279,7 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     size_t pos;
     unsigned int i;
     int truncated;
+    int cut_entry = 0;      /* the read limit fell inside an entry */
 
     for (i = 0; i < nvars; i++) {
         vars[i].found = 0;
@@ -3311,16 +3312,18 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
             break;
         total += (size_t)n;
     }
-    /* If the buffer is exactly full, try one more zero-byte read to
-     * distinguish "environ exactly fits" from "environ was truncated". */
+    /* If the buffer is exactly full, try to read one more byte to
+     * distinguish "environ exactly fits" from "environ was truncated". If
+     * that byte is a NUL, it ends the last entry, which is then complete. */
     if (total == AC_ENVIRON_BUF - 1) {
         char dummy;
         do {
             n = read(fd, &dummy, 1);
         } while (n < 0 && errno == EINTR);
-        if (n > 0)
+        if (n > 0) {
             truncated = 1;
-        else if (n < 0) {
+            cut_entry = dummy != '\0';
+        } else if (n < 0) {
             close(fd);
             free(buf);
             return -1;
@@ -3359,7 +3362,7 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                  * the synthetic buf[total] terminator, not the real one, and
                  * value is only a prefix (#172). */
                 vars[i].truncated = (entry_len - nlen - 1) >= sizeof(vars[i].value) ||
-                                    (truncated && pos + entry_len == total);
+                                    (cut_entry && pos + entry_len == total);
                 vars[i].found = 1;
             }
         }
