@@ -476,6 +476,15 @@ layer `VK_LAYER_MANGOHUD_overlay` to blend in — so the one-shot CLI check
 reports every active layer regardless of the allowlist, precisely so a
 human reviewing it isn't relying on the name check alone.
 
+**A scan that can't be completed is reported as inconclusive, not clean.**
+Some causes are under the target's control, so each process's scan has fixed
+limits: 64 layers, 1,024 manifest files and 16,384 directory entries. Beyond
+any of them, or when a directory or manifest can't be read, the CLI and the
+periodic check say why the scan is inconclusive and still name the layers
+found up to that point. The periodic check gives that warning once per
+process; a partial scan can add a new layer to the process's baseline (and
+warn about it), but never creates a baseline or removes anything from one.
+
 **Periodic check re-scans every cycle, not once per pid.** Unlike the
 environ-based checks above, manifest files live on disk and can change
 while a session is already running, so treating environ's "fixed at

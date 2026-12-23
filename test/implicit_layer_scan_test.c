@@ -10,6 +10,11 @@
  *    read in full and its layer found.
  *  - more manifests than the scan can hold makes the scan inconclusive
  *    with a reason, instead of silently dropping the ones past the cap.
+ *  - layers found before the scan became inconclusive are still returned.
+ *  - a directory with too many entries, or too many files that are not
+ *    layers, stops the scan at a fixed limit.
+ *  - a path the loader can open is scanned even when it is already at the
+ *    kernel's path-length or symlink limit.
  *  - a search-path variable too long to read in full is inconclusive with
  *    a reason.
  *
@@ -25,6 +30,7 @@
 #include "../src/anticheat_daemon.c"
 #undef main
 
+#include <ftw.h>
 #include <sys/wait.h>
 
 /* Fixture paths are built from a mkdtemp() dir far shorter than PATH_MAX;
@@ -127,6 +133,31 @@ static int has_layer(const struct ac_implicit_layer *l, int n, const char *name)
     for (i = 0; i < n; i++)
         if (strcmp(l[i].name, name) == 0)
             return 1;
+    return 0;
+}
+
+static int remove_entry(const char *path, const struct stat *st, int type,
+                        struct FTW *ftw)
+{
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
+/* `n` empty files in `dir`, named with `suffix`. */
+static int make_files(const char *dir, int n, const char *suffix)
+{
+    char path[PATH_MAX];
+    int i, fd;
+
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), "%s/f%05d%s", dir, i, suffix);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0)
+            return -1;
+        close(fd);
+    }
     return 0;
 }
 
@@ -245,6 +276,111 @@ int main(void)
               "manifest overflow reports a reason");
     }
 
+    /* --- What was found before an overflow is still returned. --- */
+    snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s",
+             evil, many);
+    {
+        char *envp[] = { env_home, env_add, NULL };
+
+        n = scan_child(envp, layers);
+        CHECK(n == -1 && has_layer(layers, (int)g_implicit_scan_partial,
+                                   "VK_LAYER_AC_TEST_EVIL"),
+              "a layer found before the overflow is still returned");
+    }
+
+    /* --- Work limits. --- */
+    {
+        char crowd[PATH_MAX], junk[PATH_MAX];
+        char *envp[] = { env_home, env_add, NULL };
+
+        snprintf(crowd, sizeof(crowd), "%s/crowd", tmpdir);
+        snprintf(junk, sizeof(junk), "%s/junk", tmpdir);
+        CHECK(mkdir_p(crowd) == 0 && mkdir_p(junk) == 0 &&
+              make_files(crowd, AC_IMPLICIT_SCAN_MAX_ENTRIES, ".txt") == 0 &&
+              make_files(junk, AC_IMPLICIT_SCAN_MAX_MANIFESTS + 1,
+                         ".json") == 0, "work-limit fixtures");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s",
+                 evil, crowd);
+        n = scan_child(envp, layers);
+        CHECK(n == -1 && strstr(g_implicit_scan_why, "entries") != NULL &&
+              has_layer(layers, (int)g_implicit_scan_partial,
+                        "VK_LAYER_AC_TEST_EVIL"),
+              "too many directory entries stop the scan with a reason");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s",
+                 evil, junk);
+        n = scan_child(envp, layers);
+        CHECK(n == -1 && strstr(g_implicit_scan_why, "files") != NULL &&
+              has_layer(layers, (int)g_implicit_scan_partial,
+                        "VK_LAYER_AC_TEST_EVIL"),
+              "too many non-layer .json files stop the scan with a reason");
+    }
+
+    /* --- Paths exactly at the kernel's limits, which the loader opens. --- */
+    {
+        char deep[PATH_MAX], link_to[PATH_MAX], link_at[PATH_MAX];
+        struct stat st;
+        char *envp[] = { env_home, env_add, NULL };
+
+        /* Leaves room for "/a.json" and nothing like a /proc prefix. */
+        snprintf(deep, sizeof(deep), "%s", tmpdir);
+        while ((off = strlen(deep)) < PATH_MAX - 11) {
+            size_t part = PATH_MAX - 11 - off;
+
+            if (part > 201)
+                part = part < 203 ? 100 : 201;
+            deep[off] = '/';
+            memset(deep + off + 1, 'd', part - 1);
+            deep[off + part] = '\0';
+        }
+        CHECK(mkdir_p(deep) == 0 &&
+              write_manifest(deep, "a.json", "VK_LAYER_AC_TEST_DEEP") == 0,
+              "path-length fixture");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s", deep);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_DEEP"),
+              "layer in a directory at the path-length limit is found");
+
+        /* 40 symlinks in a row is the most the kernel follows. */
+        snprintf(link_at, sizeof(link_at), "%s", evil);
+        for (i = 0; i < 40; i++) {
+            snprintf(link_to, sizeof(link_to), "%s", link_at);
+            snprintf(link_at, sizeof(link_at), "%s/link%02d", tmpdir, i);
+            if (symlink(link_to, link_at) != 0)
+                break;
+        }
+        CHECK(i == 40 && stat(link_at, &st) == 0, "symlink-chain fixture");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s",
+                 link_at);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_EVIL"),
+              "layer behind the longest allowed symlink chain is found");
+    }
+
+    /* --- Partial scans in the periodic check. --- */
+    {
+        struct ac_prot_item item;
+        struct ac_implicit_layer_id id[2];
+        struct ac_implicit_layer_baseline *b = &g_implicit_layer_baseline[0];
+
+        memset(&item, 0, sizeof(item));
+        memset(id, 0, sizeof(id));
+        item.pid = 4194304;
+        snprintf(id[0].name, sizeof(id[0].name), "A");
+        snprintf(id[1].name, sizeof(id[1].name), "B");
+        check_implicit_layers_partial(&item, 7, id, 2, "A, B");
+        CHECK(!b->in_use, "a partial scan does not create a baseline");
+        b->in_use = b->have_starttime = 1;
+        b->pid = item.pid;
+        b->starttime = 7;
+        ac_implicit_baseline_store(b, id, 1);
+        check_implicit_layers_partial(&item, 7, id, 2, "A, B");
+        CHECK(b->nunknown == 2 && strcmp(b->ids[1].name, "B") == 0,
+              "a partial scan adds a new layer to the baseline");
+        check_implicit_layers_partial(&item, 7, id, 1, "A");
+        CHECK(b->nunknown == 2, "a partial scan removes nothing from it");
+        memset(b, 0, sizeof(*b));
+    }
+
     /* --- Search-path variable too long to read in full. --- */
     snprintf(env_long, sizeof(env_long), "VK_ADD_IMPLICIT_LAYER_PATH=");
     off = strlen(env_long);
@@ -260,13 +396,8 @@ int main(void)
               "over-long search-path variable reports a reason");
     }
 
-    /* Cleanup (best effort). */
-    {
-        char cmd[PATH_MAX + 16];
-
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmpdir);
-        (void)!system(cmd);
-    }
+    CHECK(nftw(tmpdir, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0,
+          "fixtures removed");
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
