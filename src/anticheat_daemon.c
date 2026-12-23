@@ -1859,16 +1859,17 @@ static int check_vk_layer_env(int pid)
         vars[i].name = AC_VK_LAYER_ENV_VARS[i];
     }
     rc = ac_read_environ_vars(pid, vars, AC_VK_LAYER_ENV_VARS_COUNT);
-    if (rc < 0) {
-        printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)\n",
-               pid, strerror(errno));
-        return -1;
-    }
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         if (!vars[i].found)
             continue;
         printf("  Vulkan-layer check: %s=%s\n", vars[i].name, vars[i].value);
         found_any = 1;
+    }
+    if (rc < 0) {
+        printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)%s\n",
+               pid, strerror(errno),
+               found_any ? " (matches above were still reported)" : "");
+        return found_any ? 1 : -1;
     }
     if (!found_any) {
         printf("  Vulkan-layer check: no layer-activation environment variables set\n");
@@ -3363,12 +3364,16 @@ static int ac_read_ld_preload(int pid, char *out, size_t outsz)
     memset(&q, 0, sizeof(q));
     q.name = "LD_PRELOAD";
     rc = ac_read_environ_vars(pid, &q, 1);
+    if (q.found) {
+        /* A hit is reliable even when the environ read was truncated
+         * (ac_read_environ_vars() only sets found on a matched entry).
+         * Report it rather than discarding it as "inconclusive". */
+        snprintf(out, outsz, "%s", q.value);
+        return 1;
+    }
     if (rc < 0)
         return -1;
-    if (!q.found)
-        return 0;
-    snprintf(out, outsz, "%s", q.value);
-    return 1;
+    return 0;
 }
 
 /* Vulkan-layer injection: the render-hook check above only catches
@@ -3687,32 +3692,58 @@ static void check_vk_layers_periodic(void)
             memset(&vars[j], 0, sizeof(vars[j]));
             vars[j].name = AC_VK_LAYER_ENV_VARS[j];
         }
-        if (ac_read_environ_vars(pl.items[i].pid, vars,
-                                  AC_VK_LAYER_ENV_VARS_COUNT) < 0) {
-            if (!environ_trunc_already_warned(pl.items[i].pid, st0,
+        {
+            int erc = ac_read_environ_vars(pl.items[i].pid, vars,
+                                            AC_VK_LAYER_ENV_VARS_COUNT);
+            int found_any = 0;
+
+            for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
+                if (vars[j].found) {
+                    found_any = 1;
+                    break;
+                }
+            }
+
+            if (erc < 0 && !found_any) {
+                if (!environ_trunc_already_warned(pl.items[i].pid, st0,
+                                                  AC_ENVIRON_TRUNC_VK_LAYER) &&
+                    proc_same_generation(pl.items[i].pid, st0)) {
+                    logmsg(LOG_WARNING,
+                           "pid %d (%.*s): environ too large / unreadable, "
+                           "Vulkan-layer check inconclusive",
+                           pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
+                    environ_trunc_mark_warned(pl.items[i].pid, st0,
+                                             AC_ENVIRON_TRUNC_VK_LAYER);
+                }
+                continue;
+            }
+            if (!proc_same_generation(pl.items[i].pid, st0))
+                continue;   /* exited/reused mid-check: vars may be another
+                             * generation's -- discard, retry next period */
+            for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
+                if (!vars[j].found)
+                    continue;
+                logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s observed in environment -- "
+                       "common for legitimate overlay tools (MangoHud) as well "
+                       "as Vulkan-layer-based hooking; informational only, not "
+                       "a verdict on its own",
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                       vars[j].name, vars[j].value);
+            }
+            if (erc < 0 && found_any &&
+                !environ_trunc_already_warned(pl.items[i].pid, st0,
                                               AC_ENVIRON_TRUNC_VK_LAYER) &&
                 proc_same_generation(pl.items[i].pid, st0)) {
+                /* Some names were matched before truncation, but others may
+                 * sit past the cut point -- report the hits above and also
+                 * note the scan was incomplete. */
                 logmsg(LOG_WARNING,
                        "pid %d (%.*s): environ too large / unreadable, "
-                       "Vulkan-layer check inconclusive",
+                       "Vulkan-layer check incomplete (reported matches above)",
                        pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
                 environ_trunc_mark_warned(pl.items[i].pid, st0,
                                          AC_ENVIRON_TRUNC_VK_LAYER);
             }
-            continue;
-        }
-        if (!proc_same_generation(pl.items[i].pid, st0))
-            continue;   /* exited/reused mid-check: vars may be another
-                         * generation's -- discard, retry next period */
-        for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
-            if (!vars[j].found)
-                continue;
-            logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s observed in environment -- "
-                   "common for legitimate overlay tools (MangoHud) as well "
-                   "as Vulkan-layer-based hooking; informational only, not "
-                   "a verdict on its own",
-                   pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                   vars[j].name, vars[j].value);
         }
         vklayer_mark_warned(pl.items[i].pid, st0);
     }
