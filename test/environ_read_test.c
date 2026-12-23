@@ -10,6 +10,7 @@
  *    (-1/EMSGSIZE), never a confident "not set".
  *  - a value cut in half by the read limit is flagged as incomplete,
  *    not reported as if it were the whole value.
+ *  - the "[value cut off]" marker survives logmsg()'s own length limit.
  *  - a small environment still reads cleanly (0, found or not found).
  *
  * Each case execs /bin/sleep with a crafted environment and reads that
@@ -53,6 +54,38 @@ static char *make_pad(int idx)
     memset(s + off, 'x', PAD_LEN);
     s[off + PAD_LEN] = '\0';
     return s;
+}
+
+/* The line log_environ_observed() writes to stderr for an LD_PRELOAD value
+ * of `len` bytes, or "" on error. */
+static void logged_line(size_t len, int cut, char *out, size_t outlen)
+{
+    struct ac_prot_item item;
+    char value[AC_LOGMSG_BUF];
+    FILE *tmp = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    size_t n = 0;
+
+    out[0] = '\0';
+    if (tmp && saved >= 0 && len < sizeof(value)) {
+        memset(&item, 0, sizeof(item));
+        item.pid = 4194304;
+        memset(item.comm, 'c', sizeof(item.comm));
+        memset(value, 'v', len);
+        value[len] = '\0';
+        fflush(stderr);
+        dup2(fileno(tmp), STDERR_FILENO);
+        log_environ_observed(&item, "LD_PRELOAD", value, cut, "note");
+        fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+        rewind(tmp);
+        n = fread(out, 1, outlen - 1, tmp);
+        out[n] = '\0';
+    }
+    if (saved >= 0)
+        close(saved);
+    if (tmp)
+        fclose(tmp);
 }
 
 /* Fork+exec /bin/sleep with exactly `envp`. Returns the child pid once it
@@ -213,6 +246,22 @@ int main(void)
         }
         for (i = 0; i < 3; i++)
             free(cut_pads[i]);
+    }
+
+    /* --- The cut marker stays inside the log message. --- */
+    {
+        char line[2 * AC_LOGMSG_BUF];
+
+        logged_line(AC_LOGMSG_BUF - 1, 1, line, sizeof(line));
+        CHECK(strstr(line, "LD_PRELOAD [value cut off]=vvv") != NULL,
+              "log: a cut value that fills the buffer keeps its marker");
+        logged_line(AC_LOGMSG_BUF - 10, 0, line, sizeof(line));
+        CHECK(strstr(line, "LD_PRELOAD [value cut off]=vvv") != NULL,
+              "log: a complete value the log line cuts is marked");
+        logged_line(40, 0, line, sizeof(line));
+        CHECK(strstr(line, "LD_PRELOAD=vvv") != NULL &&
+              strstr(line, "observed in environment -- note") != NULL,
+              "log: a short complete value is logged whole, unmarked");
     }
 
     /* --- Small environment: clean read. --- */

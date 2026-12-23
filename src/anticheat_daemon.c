@@ -112,10 +112,13 @@ static void die(const char *fmt, ...)
     exit(1);
 }
 
+/* Longest log message, including its NUL: logmsg() cuts anything longer. */
+#define AC_LOGMSG_BUF 512
+
 static void logmsg(int pri, const char *fmt, ...)
 {
     va_list ap;
-    char buf[512];
+    char buf[AC_LOGMSG_BUF];
 
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -3555,6 +3558,25 @@ static void environ_trunc_mark_warned(int pid, unsigned long long st0,
     }
 }
 
+/* Warn that `name` is set in a protected process's environment. `cut` says
+ * the value is only a prefix of the real one. The marker goes before the
+ * value, because logmsg() cuts the end of a long message and would drop a
+ * marker placed after it; a value that logmsg() itself would cut is marked
+ * too. */
+static void log_environ_observed(const struct ac_prot_item *item,
+                                 const char *name, const char *value, int cut,
+                                 const char *note)
+{
+    char head[128];
+
+    snprintf(head, sizeof(head), "pid %d (%.*s): %s", item->pid, AC_MAX_COMM,
+             item->comm, name);
+    if (strlen(head) + 1 + strlen(value) > AC_LOGMSG_BUF - 1)
+        cut = 1;
+    logmsg(LOG_WARNING, "%s%s=%s observed in environment -- %s", head,
+           cut ? " [value cut off]" : "", value, note);
+}
+
 static void check_ld_preload_periodic(void)
 {
     struct ac_prot_list pl;
@@ -3605,12 +3627,10 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%.*s): LD_PRELOAD=%s%s observed in environment -- "
+        log_environ_observed(&pl.items[i], "LD_PRELOAD", val, incomplete,
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
-               "informational only, not a verdict on its own",
-               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm, val,
-               incomplete ? " [value cut off]" : "");
+               "informational only, not a verdict on its own");
         preload_mark_warned(pl.items[i].pid, st0);
     }
 }
@@ -3746,13 +3766,11 @@ static void check_vk_layers_periodic(void)
         for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
             if (!vars[j].found)
                 continue;
-            logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s%s observed in environment -- "
+            log_environ_observed(&pl.items[i], vars[j].name, vars[j].value,
+                   vars[j].truncated,
                    "common for legitimate overlay tools (MangoHud) as well "
                    "as Vulkan-layer-based hooking; informational only, not "
-                   "a verdict on its own",
-                   pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                   vars[j].name, vars[j].value,
-                   vars[j].truncated ? " [value cut off]" : "");
+                   "a verdict on its own");
         }
         vklayer_mark_warned(pl.items[i].pid, st0);
     }
