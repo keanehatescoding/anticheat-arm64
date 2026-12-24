@@ -1806,11 +1806,14 @@ struct ac_environ_query {
     char value[AC_ENVIRON_VAL_LEN];       /* out */
     int found;                            /* out */
     int truncated;                        /* out: value didn't fit in value[] */
+    int incomplete;                       /* out: matched entry was cut off by
+                                           * environ read truncation, so value
+                                           * may be missing trailing bytes */
 };
 
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars);
-static int ac_read_ld_preload(int pid, char *out, size_t outsz);
+static int ac_read_ld_preload(int pid, char *out, size_t outsz, int *incomplete);
 
 static const char *const AC_VK_LAYER_ENV_VARS[] = {
     "VK_INSTANCE_LAYERS",
@@ -1828,7 +1831,8 @@ static const char *const AC_VK_LAYER_ENV_VARS[] = {
 static int check_ld_preload(int pid)
 {
     char val[512];
-    int rc = ac_read_ld_preload(pid, val, sizeof(val));
+    int incomplete = 0;
+    int rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
 
     if (rc < 0) {
         printf("  LD_PRELOAD check: could not read /proc/%d/environ (%s)\n",
@@ -1839,10 +1843,10 @@ static int check_ld_preload(int pid)
         printf("  LD_PRELOAD check: not set\n");
         return 0;
     }
-    printf("  LD_PRELOAD check: %s\n"
+    printf("  LD_PRELOAD check: %s%s\n"
            "    (informational only -- also used by legitimate overlay/compat\n"
            "     tools like MangoHud, gamemode, gamescope; not a verdict)\n",
-           val);
+           val, incomplete ? " [value cut off: environ was truncated]" : "");
     return 1;
 }
 
@@ -1859,16 +1863,18 @@ static int check_vk_layer_env(int pid)
         vars[i].name = AC_VK_LAYER_ENV_VARS[i];
     }
     rc = ac_read_environ_vars(pid, vars, AC_VK_LAYER_ENV_VARS_COUNT);
-    if (rc < 0) {
-        printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)\n",
-               pid, strerror(errno));
-        return -1;
-    }
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         if (!vars[i].found)
             continue;
-        printf("  Vulkan-layer check: %s=%s\n", vars[i].name, vars[i].value);
+        printf("  Vulkan-layer check: %s=%s%s\n", vars[i].name, vars[i].value,
+               vars[i].incomplete ? " [value cut off: environ was truncated]" : "");
         found_any = 1;
+    }
+    if (rc < 0) {
+        printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)%s\n",
+               pid, strerror(errno),
+               found_any ? " (matches above were still reported)" : "");
+        return found_any ? 1 : -1;
     }
     if (!found_any) {
         printf("  Vulkan-layer check: no layer-activation environment variables set\n");
@@ -3342,6 +3348,12 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                 strncmp(entry, vars[i].name, nlen) == 0 && entry[nlen] == '=') {
                 snprintf(vars[i].value, sizeof(vars[i].value), "%s", entry + nlen + 1);
                 vars[i].truncated = (entry_len - nlen - 1) >= sizeof(vars[i].value);
+                /* If the read was truncated, the last entry in the buffer ends
+                 * at the synthetic NUL we added, not a real terminator from
+                 * /proc/<pid>/environ -- so its value may be missing trailing
+                 * bytes. Earlier entries (their NUL was inside the bytes we
+                 * read) are complete. */
+                vars[i].incomplete = truncated && (pos + entry_len == total);
                 vars[i].found = 1;
             }
         }
@@ -3355,20 +3367,29 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     return 0;
 }
 
-static int ac_read_ld_preload(int pid, char *out, size_t outsz)
+static int ac_read_ld_preload(int pid, char *out, size_t outsz, int *incomplete)
 {
     struct ac_environ_query q;
     int rc;
 
+    if (incomplete)
+        *incomplete = 0;
     memset(&q, 0, sizeof(q));
     q.name = "LD_PRELOAD";
     rc = ac_read_environ_vars(pid, &q, 1);
+    if (q.found) {
+        /* A hit is reliable even when the environ read was truncated
+         * (ac_read_environ_vars() only sets found on a matched entry).
+         * Report it rather than discarding it as "inconclusive", but
+         * preserve whether the value itself was cut off mid-entry. */
+        snprintf(out, outsz, "%s", q.value);
+        if (incomplete)
+            *incomplete = q.incomplete;
+        return 1;
+    }
     if (rc < 0)
         return -1;
-    if (!q.found)
-        return 0;
-    snprintf(out, outsz, "%s", q.value);
-    return 1;
+    return 0;
 }
 
 /* Vulkan-layer injection: the render-hook check above only catches
@@ -3557,8 +3578,10 @@ static void check_ld_preload_periodic(void)
             continue;   /* gone before the check; retry next period */
         if (preload_already_warned(pl.items[i].pid, st0))
             continue;
+        int preload_incomplete = 0;
         {
-            int lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val));
+            int lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val),
+                                         &preload_incomplete);
 
             if (lrc < 0) {
                 if (!environ_trunc_already_warned(pl.items[i].pid, st0,
@@ -3579,11 +3602,24 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%.*s): LD_PRELOAD=%s observed in environment -- "
+        logmsg(LOG_WARNING, "pid %d (%.*s): %sLD_PRELOAD=%s observed in environment -- "
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
                "informational only, not a verdict on its own",
-               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm, val);
+               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+               preload_incomplete ? "(value cut off by environ truncation) " : "",
+               val);
+        if (preload_incomplete &&
+            !environ_trunc_already_warned(pl.items[i].pid, st0,
+                                          AC_ENVIRON_TRUNC_LD_PRELOAD) &&
+            proc_same_generation(pl.items[i].pid, st0)) {
+            logmsg(LOG_WARNING,
+                   "pid %d (%.*s): environ too large / unreadable, "
+                   "LD_PRELOAD value above was cut off at the read limit",
+                   pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
+            environ_trunc_mark_warned(pl.items[i].pid, st0,
+                                     AC_ENVIRON_TRUNC_LD_PRELOAD);
+        }
         preload_mark_warned(pl.items[i].pid, st0);
     }
 }
@@ -3687,32 +3723,60 @@ static void check_vk_layers_periodic(void)
             memset(&vars[j], 0, sizeof(vars[j]));
             vars[j].name = AC_VK_LAYER_ENV_VARS[j];
         }
-        if (ac_read_environ_vars(pl.items[i].pid, vars,
-                                  AC_VK_LAYER_ENV_VARS_COUNT) < 0) {
-            if (!environ_trunc_already_warned(pl.items[i].pid, st0,
+        {
+            int erc = ac_read_environ_vars(pl.items[i].pid, vars,
+                                            AC_VK_LAYER_ENV_VARS_COUNT);
+            int found_any = 0;
+
+            for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
+                if (vars[j].found) {
+                    found_any = 1;
+                    break;
+                }
+            }
+
+            if (erc < 0 && !found_any) {
+                if (!environ_trunc_already_warned(pl.items[i].pid, st0,
+                                                  AC_ENVIRON_TRUNC_VK_LAYER) &&
+                    proc_same_generation(pl.items[i].pid, st0)) {
+                    logmsg(LOG_WARNING,
+                           "pid %d (%.*s): environ too large / unreadable, "
+                           "Vulkan-layer check inconclusive",
+                           pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
+                    environ_trunc_mark_warned(pl.items[i].pid, st0,
+                                             AC_ENVIRON_TRUNC_VK_LAYER);
+                }
+                continue;
+            }
+            if (!proc_same_generation(pl.items[i].pid, st0))
+                continue;   /* exited/reused mid-check: vars may be another
+                             * generation's -- discard, retry next period */
+            for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
+                if (!vars[j].found)
+                    continue;
+                logmsg(LOG_WARNING, "pid %d (%.*s): %s%s=%s observed in environment -- "
+                       "common for legitimate overlay tools (MangoHud) as well "
+                       "as Vulkan-layer-based hooking; informational only, not "
+                       "a verdict on its own",
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+                       vars[j].incomplete ? "(value cut off by environ truncation) " : "",
+                       vars[j].name, vars[j].value);
+            }
+            if (erc < 0 && found_any &&
+                !environ_trunc_already_warned(pl.items[i].pid, st0,
                                               AC_ENVIRON_TRUNC_VK_LAYER) &&
                 proc_same_generation(pl.items[i].pid, st0)) {
+                /* Some names were matched before truncation, but others may
+                 * sit past the cut point -- report the hits above and also
+                 * note the scan was incomplete. */
                 logmsg(LOG_WARNING,
                        "pid %d (%.*s): environ too large / unreadable, "
-                       "Vulkan-layer check inconclusive",
+                       "Vulkan-layer check incomplete (reported matches above; "
+                       "any value marked cut off is incomplete)",
                        pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
                 environ_trunc_mark_warned(pl.items[i].pid, st0,
                                          AC_ENVIRON_TRUNC_VK_LAYER);
             }
-            continue;
-        }
-        if (!proc_same_generation(pl.items[i].pid, st0))
-            continue;   /* exited/reused mid-check: vars may be another
-                         * generation's -- discard, retry next period */
-        for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
-            if (!vars[j].found)
-                continue;
-            logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s observed in environment -- "
-                   "common for legitimate overlay tools (MangoHud) as well "
-                   "as Vulkan-layer-based hooking; informational only, not "
-                   "a verdict on its own",
-                   pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                   vars[j].name, vars[j].value);
         }
         vklayer_mark_warned(pl.items[i].pid, st0);
     }
