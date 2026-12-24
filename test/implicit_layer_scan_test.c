@@ -925,8 +925,25 @@ int main(void)
         item.pid = 4194304;
         snprintf(id[0].name, sizeof(id[0].name), "A");
         snprintf(id[1].name, sizeof(id[1].name), "B");
-        check_implicit_layers_partial(&item, 7, id, 2);
-        CHECK(!b->in_use, "a partial scan does not create a baseline");
+        /* No complete scan yet. */
+        CHECK(partial_log_lines(&item, id, 1) == 2 &&
+              strstr(logged, "inconclusive") && strstr(logged, "A []"),
+              "no baseline: the first partial scan warns and names its layer");
+        CHECK(b->in_use && b->partial_only,
+              "a partial scan does not create a baseline");
+        CHECK(partial_log_lines(&item, id, 1) == 0,
+              "no baseline: the same partial scan again is quiet");
+        CHECK(partial_log_lines(&item, id, 2) == 1 &&
+              strstr(logged, "B []") && !strstr(logged, "A []"),
+              "no baseline: a new layer in a later partial scan is named");
+        CHECK(partial_log_lines(&item, id, 2) == 0,
+              "no baseline: and only once");
+        b->starttime = 6;
+        check_implicit_layers_partial(&item, 7, id, 1);
+        CHECK(b->starttime == 7 && b->nunknown == 1 && b->partial_only &&
+              !g_implicit_layer_baseline[1].in_use,
+              "what an earlier process with the same pid had is dropped");
+        memset(b, 0, sizeof(*b));
         b->in_use = b->have_starttime = 1;
         b->pid = item.pid;
         b->starttime = 7;
@@ -1007,6 +1024,24 @@ int main(void)
             ac_implicit_baseline_store(b, id, 1);
             CHECK(partial_log_lines(NULL, NULL, 0) == 1,
                   "a layer in neither list is still logged");
+
+            /* First complete scan after partial ones only. */
+            ac_implicit_baseline_store(b, id, 1);
+            b->partial_only = 1;
+            CHECK(partial_log_lines(NULL, NULL, 0) == 1 &&
+                  strstr(logged, "earlier incomplete scans") &&
+                  strstr(logged, "VK_LAYER_AC_TEST_XDG") &&
+                  !strstr(logged, "VK_LAYER_AC_TEST_EVIL"),
+                  "the first complete scan names only what partial scans "
+                  "missed");
+            CHECK(!b->partial_only && b->nunknown == 2 &&
+                  partial_log_lines(NULL, NULL, 0) == 0,
+                  "and becomes the baseline");
+            memset(b, 0, sizeof(*b));
+            CHECK(partial_log_lines(NULL, NULL, 0) == 0 && b->in_use &&
+                  !b->partial_only && b->nunknown == 2,
+                  "with no scan before it, a complete scan is a silent "
+                  "baseline");
             if (pid > 0)
                 reap(pid);
         }

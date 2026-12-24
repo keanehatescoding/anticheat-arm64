@@ -487,8 +487,12 @@ remaining directories are not searched. Paths are followed inside the
 process's own root, absolute symlinks included. Entries the loader can't
 open either, such as missing files and symlink loops, are skipped. The
 periodic check gives the inconclusive warning once per
-process; a partial scan can add a new layer to the process's baseline (and
-warn about it), but never creates a baseline or removes anything from one.
+process, but still names each unrecognized layer it hasn't named before. If
+the scans were incomplete from the start, the first complete one names any
+layer they missed and then becomes the baseline. A partial scan can add a
+layer to a baseline but never removes one. The daemon remembers up to 128
+layers per process between complete scans; beyond that, a layer already
+named can be named again.
 
 **Periodic check re-scans every cycle, not once per pid.** Unlike the
 environ-based checks above, manifest files live on disk and can change

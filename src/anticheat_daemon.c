@@ -4994,6 +4994,8 @@ struct ac_implicit_layer_baseline {
      * not reported again every cycle. */
     unsigned int       nextra;
     struct ac_implicit_layer_id extra[AC_MAX_IMPLICIT_LAYERS];
+    int                partial_only;    /* no complete scan yet: only what
+                                         * partial scans reported */
     int                in_use;
 };
 static struct ac_implicit_layer_baseline g_implicit_layer_baseline[AC_MAX_PROTS];
@@ -5055,12 +5057,15 @@ static void ac_implicit_baseline_store(struct ac_implicit_layer_baseline *b,
         memset(&b->ids[k], 0, sizeof(b->ids[k]));
     b->nunknown = n;
     b->nextra = 0;
+    b->partial_only = 0;
 }
 
 /* Remember cur[0..n), at most AC_MAX_IMPLICIT_LAYERS layers of which some
  * are new, after a partial scan. Nothing leaves ids[]; what doesn't fit
  * there goes to extra[]. If that is full as well it starts over with this
- * scan's layers, which always fit, so an unchanged scan stays quiet. */
+ * scan's layers, which always fit, so an unchanged scan stays quiet. A layer
+ * dropped that way is reported again if it comes back: the memory is bounded,
+ * and a repeated warning is better than a missing one. */
 static void ac_implicit_baseline_add(struct ac_implicit_layer_baseline *b,
                                      const struct ac_implicit_layer_id *cur,
                                      unsigned int n)
@@ -5150,9 +5155,11 @@ static void log_implicit_layers(const struct ac_prot_item *item,
  * control (its environment, its home directory), so a quiet `continue`
  * would let it switch this check off for its whole lifetime. Warn once per
  * pid generation, same as the environ-based checks, naming what was found.
- * After that, a layer missing from an existing baseline is still reported.
- * A partial scan never creates a baseline or removes anything from one: the
- * layers it missed would look new on the next complete scan. */
+ * After that, a layer not reported before is still reported. Without a
+ * baseline, what was reported is kept in a partial_only entry, which the
+ * first complete scan turns into the baseline. A partial scan never removes
+ * anything from a baseline: the layers it missed would look new on the next
+ * complete scan. */
 static void check_implicit_layers_partial(const struct ac_prot_item *item,
                                           unsigned long long st0,
                                           const struct ac_implicit_layer_id *ids,
@@ -5163,12 +5170,21 @@ static void check_implicit_layers_partial(const struct ac_prot_item *item,
 
     for (i = 0; i < AC_MAX_PROTS; i++) {
         if (g_implicit_layer_baseline[i].in_use &&
-            g_implicit_layer_baseline[i].pid == item->pid &&
-            g_implicit_layer_baseline[i].have_starttime &&
-            g_implicit_layer_baseline[i].starttime == st0) {
+            g_implicit_layer_baseline[i].pid == item->pid) {
             b = &g_implicit_layer_baseline[i];
             break;
         }
+        if (!b && !g_implicit_layer_baseline[i].in_use)
+            b = &g_implicit_layer_baseline[i];
+    }
+    if (b && (!b->in_use || !b->have_starttime || b->starttime != st0)) {
+        /* Free, or left by an earlier process with this pid. */
+        memset(b, 0, sizeof(*b));
+        b->pid = item->pid;
+        b->starttime = st0;
+        b->have_starttime = 1;
+        b->partial_only = 1;
+        b->in_use = 1;
     }
     if (!environ_trunc_already_warned(item->pid, st0,
                                       AC_ENVIRON_TRUNC_IMPLICIT_LAYER)) {
@@ -5286,9 +5302,14 @@ static void check_implicit_layers_periodic(void)
              * library under the same name. Compare (name, library_path)
              * pairs: any pair in the current set that wasn't in the
              * baseline, nor already reported by a partial scan, is a
-             * change. */
+             * change. On the first complete scan after partial ones there
+             * is no baseline yet, but those scans may have missed layers:
+             * name these too instead of accepting them silently. */
             log_implicit_layers(&pl.items[i], &g_implicit_layer_baseline[slot],
-                                cur_ids, cur_n, " (new)");
+                                cur_ids, cur_n,
+                                g_implicit_layer_baseline[slot].partial_only ?
+                                " (not found by earlier incomplete scans)" :
+                                " (new)");
         }
         g_implicit_layer_baseline[slot].count = unknown;
         ac_implicit_baseline_store(&g_implicit_layer_baseline[slot], cur_ids, cur_n);
