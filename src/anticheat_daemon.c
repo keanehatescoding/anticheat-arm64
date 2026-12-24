@@ -78,9 +78,11 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/syslog.h>
+#include <sys/vfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <linux/limits.h>
+#include <linux/magic.h>
 #include <linux/openat2.h>
 
 #include "anticheat.h"
@@ -4063,7 +4065,13 @@ struct ac_target_fs {
     int pid;
     int rootfd;
     int cwdfd;      /* opened when a relative search path needs it, or -1 */
+    unsigned int steps;     /* path components walked by ac_target_walk() */
 };
+
+/* Path components and symlinks ac_target_walk() follows in one scan. Each
+ * costs a few syscalls, and the target chooses the paths. */
+#define AC_TARGET_WALK_MAX_STEPS 65536U
+#define AC_TARGET_WALK_MAX_LINKS 40     /* the kernel's own limit */
 
 /* openat2() with `resolve`. EAGAIN means a rename or mount elsewhere raced
  * with a ".." in the path; try a few times. */
@@ -4083,59 +4091,173 @@ static int ac_openat2(int dirfd, const char *path, int flags, uint64_t resolve)
     return fd;
 }
 
-/* `cwd` as a path inside `root`, both as /proc shows them (a chroot()ed
- * process's links carry the chroot's own path). NULL if it is not inside. */
-static const char *ac_path_in_root(const char *root, const char *cwd)
+/* 1 if both descriptors are the same directory on the same mount, 0 if not,
+ * -1 on error. */
+static int ac_same_dir(int a, int b)
 {
-    size_t len = strlen(root);
+    struct statx sa, sb;
 
-    if (root[0] != '/' || cwd[0] != '/')
-        return NULL;
-    if (len == 1)
-        return cwd;
-    if (strncmp(cwd, root, len) != 0)
-        return NULL;
-    if (!cwd[len])
-        return "/";
-    return cwd[len] == '/' ? cwd + len : NULL;
+    if (statx(a, "", AT_EMPTY_PATH, STATX_INO | STATX_MNT_ID, &sa) != 0 ||
+        statx(b, "", AT_EMPTY_PATH, STATX_INO | STATX_MNT_ID, &sb) != 0)
+        return -1;
+    return sa.stx_dev_major == sb.stx_dev_major &&
+           sa.stx_dev_minor == sb.stx_dev_minor && sa.stx_ino == sb.stx_ino &&
+           (!(sa.stx_mask & sb.stx_mask & STATX_MNT_ID) ||
+            sa.stx_mnt_id == sb.stx_mnt_id);
 }
 
-/* Joins the target's working directory and `path` into a path inside the
- * target's root. -1 when there is no such path: the directory was deleted,
- * is outside the root, or the result is too long. */
-static int ac_target_cwd_join(const struct ac_target_fs *t, const char *path,
-                              char *out, size_t outsz)
+/* Opens `name`, one component, in `dir` without following a symlink. If it
+ * is one, returns -2 with its target in link[PATH_MAX]. */
+static int ac_open_component(int dir, const char *name, int flags, char *link)
 {
-    char proc[64], root[PATH_MAX], cwd[PATH_MAX];
-    const char *in;
-    struct stat want, got;
+    struct stat st;
+    int tries, fd, err;
     ssize_t n;
-    int fd, same, len;
 
-    snprintf(proc, sizeof(proc), "/proc/%d/root", t->pid);
-    n = readlink(proc, root, sizeof(root));
-    if (n <= 0 || (size_t)n >= sizeof(root))
-        return -1;
-    root[n] = '\0';
-    snprintf(proc, sizeof(proc), "/proc/%d/cwd", t->pid);
-    n = readlink(proc, cwd, sizeof(cwd));
-    if (n <= 0 || (size_t)n >= sizeof(cwd))
-        return -1;
-    cwd[n] = '\0';
-    in = ac_path_in_root(root, cwd);
-    if (!in)
-        return -1;
-    /* The link is only text: use it if it leads to the same directory. */
-    fd = ac_openat2(t->rootfd, in, O_PATH | O_DIRECTORY, RESOLVE_IN_ROOT);
+    for (tries = 0; tries < 8; tries++) {
+        n = readlinkat(dir, name, link, PATH_MAX);
+        if (n >= PATH_MAX) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        if (n >= 0) {
+            link[n] = '\0';
+            return -2;
+        }
+        if (errno != EINVAL)
+            return -1;
+        fd = openat(dir, name, flags | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            err = errno;
+            /* Unless it has just become a symlink, that is the answer. */
+            if (err != ELOOP && err != ENOTDIR && err != EINTR)
+                return -1;
+            if (err == ENOTDIR && readlinkat(dir, name, link, PATH_MAX) < 0) {
+                if (errno == EINVAL)
+                    errno = ENOTDIR;
+                return -1;
+            }
+            continue;
+        }
+        if (!(flags & O_PATH) || (fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)))
+            return fd;
+        close(fd);
+    }
+    errno = EAGAIN;     /* it keeps changing: not the loader's answer */
+    return -1;
+}
+
+/* Opens the relative `path` from the target's working directory, inside the
+ * target's root, one component at a time. openat2() can't do this: it takes
+ * one descriptor, as both the starting point and the root. Starting from
+ * the open directory rather than its name keeps a rename from leading the
+ * scan elsewhere, and a deep directory from making the path too long.
+ *
+ * Fails with EXDEV at a symlink in /proc: it may be a magic link, or name
+ * whoever reads it ("self"), so its text is not what the target follows. */
+static int ac_target_walk(struct ac_target_fs *t, const char *path, int flags)
+{
+    char *rest = strdup(path), *p = rest, link[PATH_MAX];
+    int dir = fcntl(t->cwdfd, F_DUPFD_CLOEXEC, 0);
+    int links = 0, fd = -1, err = 0;
+
+    if (!rest || dir < 0) {
+        err = errno;
+        goto out;
+    }
+    if (!*p) {
+        err = ENOENT;
+        goto out;
+    }
+    for (;;) {
+        char name[NAME_MAX + 1];
+        size_t len;
+        int last, next;
+
+        p += strspn(p, "/");
+        len = strcspn(p, "/");
+        if (len == 0 || (len == 1 && p[0] == '.' && !p[1])) {
+            /* The path ends at a directory we already have. */
+            fd = openat(dir, ".", flags | O_CLOEXEC);
+            err = errno;
+            break;
+        }
+        if (len > NAME_MAX) {
+            err = ENAMETOOLONG;
+            break;
+        }
+        if (++t->steps > AC_TARGET_WALK_MAX_STEPS) {
+            err = E2BIG;
+            break;
+        }
+        memcpy(name, p, len);
+        name[len] = '\0';
+        p += len;
+        last = !*p;
+        if (strcmp(name, ".") == 0)
+            continue;
+        if (strcmp(name, "..") == 0) {
+            int at_root = ac_same_dir(dir, t->rootfd);
+
+            if (at_root > 0)
+                continue;
+            next = at_root < 0 ? -1 : openat(dir, "..", O_PATH | O_DIRECTORY |
+                                                        O_CLOEXEC);
+        } else {
+            next = ac_open_component(dir, name,
+                                     last ? flags : O_PATH | O_DIRECTORY, link);
+        }
+        if (next == -1) {
+            err = errno;
+            break;
+        }
+        if (next == -2) {
+            struct statfs sfs;
+            char *joined;
+            size_t llen = strlen(link), rlen = strlen(p);
+
+            if (++links > AC_TARGET_WALK_MAX_LINKS) {
+                err = ELOOP;
+                break;
+            }
+            if (fstatfs(dir, &sfs) != 0) {
+                err = errno;
+                break;
+            }
+            if (sfs.f_type == PROC_SUPER_MAGIC) {
+                err = EXDEV;
+                break;
+            }
+            joined = malloc(llen + rlen + 1);
+            if (!joined) {
+                err = ENOMEM;
+                break;
+            }
+            memcpy(joined, link, llen);
+            memcpy(joined + llen, p, rlen + 1);     /* "" or "/..." */
+            free(rest);
+            rest = p = joined;
+            if (*p != '/')
+                continue;
+            next = fcntl(t->rootfd, F_DUPFD_CLOEXEC, 0);
+            if (next < 0) {
+                err = errno;
+                break;
+            }
+        } else if (last && strcmp(name, "..") != 0) {
+            fd = next;
+            break;
+        }
+        close(dir);
+        dir = next;
+    }
+out:
+    if (dir >= 0)
+        close(dir);
+    free(rest);
     if (fd < 0)
-        return -1;
-    same = fstat(fd, &got) == 0 && fstat(t->cwdfd, &want) == 0 &&
-           got.st_dev == want.st_dev && got.st_ino == want.st_ino;
-    close(fd);
-    if (!same)
-        return -1;
-    len = snprintf(out, outsz, "%s/%s", in, path);
-    return len < 0 || (size_t)len >= outsz ? -1 : 0;
+        errno = err;
+    return fd;
 }
 
 /* Opens `path` the way the target itself would. A plain openat() from the
@@ -4144,12 +4266,9 @@ static int ac_target_cwd_join(const struct ac_target_fs *t, const char *path,
  * or a loop that the target doesn't have (#171).
  *
  * EXDEV means the path could not be followed from here, which says nothing
- * about the target: a /proc magic link, or a working directory that has no
- * path inside the target's root. */
-static int ac_target_open(const struct ac_target_fs *t, const char *path,
-                          int flags)
+ * about the target: a /proc magic link. */
+static int ac_target_open(struct ac_target_fs *t, const char *path, int flags)
 {
-    char full[PATH_MAX];
     int fd;
 
     if (path[0] == '/')
@@ -4159,16 +4278,12 @@ static int ac_target_open(const struct ac_target_fs *t, const char *path,
     fd = ac_openat2(t->cwdfd, path, flags, RESOLVE_BENEATH);
     if (fd >= 0 || errno != EXDEV)
         return fd;
-    if (ac_target_cwd_join(t, path, full, sizeof(full)) != 0) {
-        errno = EXDEV;
-        return -1;
-    }
-    return ac_openat2(t->rootfd, full, flags, RESOLVE_IN_ROOT);
+    return ac_target_walk(t, path, flags);
 }
 
 /* The same, for the entry `name` of the search directory `dir`, already
  * open as `dirfd`. */
-static int ac_target_open_entry(const struct ac_target_fs *t, int dirfd,
+static int ac_target_open_entry(struct ac_target_fs *t, int dirfd,
                                 const char *dir, const char *name, int flags)
 {
     char full[PATH_MAX];
@@ -4204,7 +4319,7 @@ static int ac_open_error_is_targets(int err)
  * `dirfd`, or `dir` itself when `name` is NULL: a manifest file named
  * directly by VK_IMPLICIT_LAYER_PATH / VK_ADD_IMPLICIT_LAYER_PATH
  * (Vulkan-Loader v1.4.326 accepts file entries there). */
-static void ac_scan_implicit_layer_file(const struct ac_target_fs *t,
+static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
                                         int dirfd, const char *dir,
                                         const char *name,
                                         struct ac_implicit_scan *s)
@@ -4298,7 +4413,7 @@ static void ac_scan_implicit_layer_file(const struct ac_target_fs *t,
 /* Scans one search-path entry of the target for *.json manifests. An entry
  * that is absent, as most are on most machines, is skipped; one that exists
  * but can't be read makes the scan incomplete. */
-static void ac_scan_implicit_layer_dir(const struct ac_target_fs *t,
+static void ac_scan_implicit_layer_dir(struct ac_target_fs *t,
                                        const char *dir,
                                        struct ac_implicit_scan *s)
 {
@@ -4884,6 +4999,22 @@ static int ac_implicit_ids_have_new(const struct ac_implicit_layer_id *cur,
     return 0;
 }
 
+/* 1 if any id in cur[0..n) is in neither ids[] nor extra[]: a layer not
+ * seen or reported yet. Each id is checked against both, since either array
+ * alone can lack one that the other has. */
+static int ac_implicit_baseline_lacks(const struct ac_implicit_layer_baseline *b,
+                                      const struct ac_implicit_layer_id *cur,
+                                      unsigned int n)
+{
+    unsigned int i;
+
+    for (i = 0; i < n; i++)
+        if (ac_implicit_ids_have_new(&cur[i], 1, b->ids, b->nunknown) &&
+            ac_implicit_ids_have_new(&cur[i], 1, b->extra, b->nextra))
+            return 1;
+    return 0;
+}
+
 /* Store cur[0..n) as the baseline's ids, clearing the unused tail. */
 static void ac_implicit_baseline_store(struct ac_implicit_layer_baseline *b,
                                        const struct ac_implicit_layer_id *cur,
@@ -4913,8 +5044,7 @@ static void ac_implicit_baseline_add(struct ac_implicit_layer_baseline *b,
 
     for (pass = 0; pass < 2; pass++) {
         for (i = 0; i < n; i++) {
-            if (!ac_implicit_ids_have_new(&cur[i], 1, b->ids, b->nunknown) ||
-                !ac_implicit_ids_have_new(&cur[i], 1, b->extra, b->nextra))
+            if (!ac_implicit_baseline_lacks(b, &cur[i], 1))
                 continue;
             if (b->nunknown < AC_MAX_IMPLICIT_LAYERS)
                 b->ids[b->nunknown++] = cur[i];
@@ -4961,7 +5091,6 @@ static void check_implicit_layers_partial(const struct ac_prot_item *item,
 {
     struct ac_implicit_layer_baseline *b = NULL;
     unsigned int i;
-    int fresh = 0;
 
     for (i = 0; i < AC_MAX_PROTS; i++) {
         if (g_implicit_layer_baseline[i].in_use &&
@@ -4984,12 +5113,7 @@ static void check_implicit_layers_partial(const struct ac_prot_item *item,
     }
     if (!b)
         return;
-    for (i = 0; i < n; i++) {
-        if (ac_implicit_ids_have_new(&ids[i], 1, b->ids, b->nunknown) &&
-            ac_implicit_ids_have_new(&ids[i], 1, b->extra, b->nextra))
-            fresh = 1;
-    }
-    if (!fresh)
+    if (!ac_implicit_baseline_lacks(b, ids, n))
         return;
     ac_implicit_baseline_add(b, ids, n);
     b->count = b->nunknown;
@@ -5105,10 +5229,10 @@ static void check_implicit_layers_periodic(void)
              * and a name-only one misses a layer repointed at a different
              * library under the same name. Compare (name, library_path)
              * pairs: any pair in the current set that wasn't in the
-             * baseline is a change. */
-            if (ac_implicit_ids_have_new(cur_ids, cur_n,
-                                         g_implicit_layer_baseline[slot].ids,
-                                         g_implicit_layer_baseline[slot].nunknown))
+             * baseline, nor already reported by a partial scan, is a
+             * change. */
+            if (ac_implicit_baseline_lacks(&g_implicit_layer_baseline[slot],
+                                           cur_ids, cur_n))
                 logmsg(LOG_WARNING, "pid %d (%.*s): %u unrecognized implicit Vulkan "
                        "layer(s) active (%s) -- not in the known-overlay "
                        "allowlist; informational only, not a verdict on its own",

@@ -17,9 +17,10 @@
  *    kernel's path-length or symlink limit.
  *  - a manifest we can't open, or too large to read in full, is
  *    inconclusive; one the loader can't open either is skipped.
- *  - absolute symlinks and ".." are followed inside the target's root.
+ *  - absolute symlinks and ".." are followed inside the target's root,
+ *    from a working directory of any depth.
  *  - a new layer seen by partial scans is logged once, even when the
- *    baseline is full.
+ *    baseline is full, and not again by the next complete scan.
  *  - a search-path variable too long to read in full is inconclusive with
  *    a reason.
  *
@@ -31,9 +32,18 @@
  *
  * Build: make implicit-layer-scan-test
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sys/ioctl.h>
+
+/* Stands in for the module, so that the periodic check can run. */
+static int test_ioctl(int fd, unsigned long req, void *arg);
+#define ioctl(fd, req, arg) test_ioctl(fd, req, arg)
 #define main ac_daemon_unused_main
 #include "../src/anticheat_daemon.c"
 #undef main
+#undef ioctl
 
 #include <ftw.h>
 #include <sys/resource.h>
@@ -56,6 +66,22 @@ static int failures;
 } while (0)
 
 static char tmpdir[PATH_MAX];
+
+static struct ac_prot_item listed;     /* the one protected process */
+
+static int test_ioctl(int fd, unsigned long req, void *arg)
+{
+    struct ac_prot_list *pl = arg;
+
+    (void)fd;
+    if (req != AC_IOCTL_LIST_PROTECTED) {
+        errno = ENOTTY;
+        return -1;
+    }
+    pl->count = 1;
+    pl->items[0] = listed;
+    return 0;
+}
 
 /* Fork+exec /bin/sleep with exactly `envp`. Returns the child pid once it
  * has exec'd (the CLOEXEC pipe closes on a successful exec), or -1. */
@@ -240,7 +266,74 @@ static struct ac_implicit_scan scan_with_fds(const char *dir, int nfds,
     return s;
 }
 
-/* Lines check_implicit_layers_partial() logs for ids[0..n). */
+/* The same for a relative `path`, from the working directory `cwd`. */
+static struct ac_implicit_scan scan_from(const char *root, const char *cwd,
+                                         const char *path,
+                                         struct ac_implicit_layer *out)
+{
+    struct ac_implicit_scan s = { .layers = out };
+    struct ac_target_fs t = { .pid = getpid() };
+
+    t.rootfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    t.cwdfd = open(cwd, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    g_implicit_scan_why = "";
+    if (t.rootfd < 0 || t.cwdfd < 0)
+        s.incomplete = s.stop = 1;
+    else
+        ac_scan_implicit_layer_dir(&t, path, &s);
+    if (t.rootfd >= 0)
+        close(t.rootfd);
+    if (t.cwdfd >= 0)
+        close(t.cwdfd);
+    return s;
+}
+
+/* Enter a new directory "end" whose path is `len` bytes, below tmpdir.
+ * Returns how many directories were made, or -1. */
+static int enter_deep_dir(size_t len)
+{
+    size_t left = len - strlen(tmpdir) - strlen("/end");
+    char name[NAME_MAX + 1];
+    int made = 0;
+
+    if (chdir(tmpdir) != 0)
+        return -1;
+    while (left > 0) {
+        size_t n = left > 201 ? 200 : left - 1;
+
+        if (left - n - 1 == 1)      /* no room for a name after this one */
+            n--;
+        memset(name, 'w', n);
+        name[n] = '\0';
+        if (mkdir(name, 0700) != 0 || chdir(name) != 0)
+            return -1;
+        left -= n + 1;
+        made++;
+    }
+    if (mkdir("end", 0700) != 0 || chdir("end") != 0)
+        return -1;
+    return made + 1;
+}
+
+/* Remove what enter_deep_dir() made, from the bottom up. */
+static int leave_deep_dir(int made)
+{
+    char path[PATH_MAX];
+
+    while (made-- > 0) {
+        const char *name;
+
+        if (!getcwd(path, sizeof(path)) || chdir("..") != 0)
+            return -1;
+        name = strrchr(path, '/') + 1;
+        if (rmdir(name) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Lines logged by one periodic check, or for ids[0..n) by
+ * check_implicit_layers_partial() when `item` is not NULL. */
 static int partial_log_lines(const struct ac_prot_item *item,
                              const struct ac_implicit_layer_id *ids,
                              unsigned int n)
@@ -252,7 +345,10 @@ static int partial_log_lines(const struct ac_prot_item *item,
         return -1;
     fflush(stderr);
     dup2(fileno(f), STDERR_FILENO);
-    check_implicit_layers_partial(item, 7, ids, n, "test layers");
+    if (item)
+        check_implicit_layers_partial(item, 7, ids, n, "test layers");
+    else
+        check_implicit_layers_periodic();
     fflush(stderr);
     dup2(saved, STDERR_FILENO);
     close(saved);
@@ -546,13 +642,41 @@ int main(void)
         s = scan_in_root("/", "/proc/self/cwd", layers);
         CHECK(s.incomplete, "a /proc magic link is inconclusive, not clean");
 
-        CHECK(ac_path_in_root("/", "/a/b") != NULL &&
-              strcmp(ac_path_in_root("/", "/a/b"), "/a/b") == 0 &&
-              strcmp(ac_path_in_root("/jail", "/jail/b"), "/b") == 0 &&
-              strcmp(ac_path_in_root("/jail", "/jail"), "/") == 0 &&
-              ac_path_in_root("/jail", "/jailbreak") == NULL &&
-              ac_path_in_root("/jail", "/") == NULL,
-              "working directory is mapped to a path inside the root");
+        /* The same from a working directory inside that root. */
+        snprintf(dir, sizeof(dir), "%s/links", root);
+        s = scan_from(root, dir, "../dirlink", layers);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_INROOT"),
+              "\"..\" then an absolute symlink stays inside the root");
+        s = scan_from(root, dir, "file.json", layers);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_INROOT"),
+              "a relative manifest that is an absolute symlink does too");
+        s = scan_from(root, dir, "../../../ac171-real/", layers);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_INROOT"),
+              "\"..\" stops at the root");
+        s = scan_from(root, dir, "../../evil", layers);
+        CHECK(!s.incomplete && s.count == 0,
+              "\"..\" can't reach a directory outside the root");
+        snprintf(path, sizeof(path), "%s/spin", root);
+        CHECK(symlink("/spin", path) == 0, "looping link");
+        s = scan_from(root, dir, "../spin", layers);
+        CHECK(!s.incomplete && s.count == 0,
+              "a looping link reached by \"..\" is skipped");
+        s = scan_from(root, dir, "../links/file.json/x", layers);
+        CHECK(!s.incomplete && s.count == 0,
+              "so is a file used as a directory");
+        {
+            char up[3 * 64 + sizeof("proc/self/cwd")] = "";
+
+            for (i = 0; i < 64; i++)
+                memcpy(up + 3 * i, "../", 3);
+            strcpy(up + 3 * 64, "proc/self/cwd");
+            s = scan_from("/", dir, up, layers);
+            CHECK(s.incomplete, "a /proc link reached by \"..\" is "
+                                "inconclusive");
+        }
 
         /* Relative entries, from the target's working directory. */
         snprintf(dir, sizeof(dir), "%s/work", tmpdir);
@@ -574,8 +698,24 @@ int main(void)
         CHECK(unlink(path) == 0 && rmdir(dir) == 0,
               "delete the working directory");
         n = scan_child(envp, layers);
-        CHECK(n == -1, "a relative entry that can't be followed from a "
-                       "deleted working directory is inconclusive");
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_EVIL"),
+              "\"..\" still works from a deleted working directory, as it "
+              "does for the target");
+
+        /* The name of the working directory plus the entry is longer than
+         * PATH_MAX, though the target can open the entry itself. */
+        n = enter_deep_dir(4090);
+        CHECK(n > 0 && write_manifest(".", "deep.json",
+                                      "VK_LAYER_AC_TEST_DEEP") == 0,
+              "deep working directory");
+        snprintf(env_add, sizeof(env_add),
+                 "VK_ADD_IMPLICIT_LAYER_PATH=../end");
+        i = scan_child(envp, layers);
+        CHECK(i >= 0 && has_layer(layers, i, "VK_LAYER_AC_TEST_DEEP"),
+              "a relative entry is followed from a working directory near "
+              "PATH_MAX");
+        CHECK(unlink("deep.json") == 0 && leave_deep_dir(n) == 0,
+              "remove the deep directory");
         CHECK(fchdir(cwd) == 0, "leave the working directory");
         close(cwd);
     }
@@ -627,6 +767,43 @@ int main(void)
             CHECK(b->nunknown == max &&
                   memcmp(b->ids, full, sizeof(full)) == 0,
                   "full baseline: partial scans leave it as it was");
+        }
+
+        /* A complete scan after them, with the real periodic check: a layer
+         * a partial scan reported, held in extra[], is not new. */
+        {
+            char *envp[] = { env_home, env_add, NULL };
+            pid_t pid;
+
+            snprintf(env_add, sizeof(env_add),
+                     "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s", evil, xdg_layer_dir);
+            pid = spawn_with_env(envp);
+            CHECK(pid > 0 && proc_starttime(pid, &b->starttime) == 0,
+                  "process for the periodic check");
+            listed.pid = b->pid = pid;
+            for (i = 0; i < 2; i++) {
+                const char *nm = i ? "VK_LAYER_AC_TEST_XDG"
+                                   : "VK_LAYER_AC_TEST_EVIL";
+
+                snprintf(id[i].name, sizeof(id[i].name), "%s", nm);
+                snprintf(id[i].lib, sizeof(id[i].lib),
+                         "/nonexistent/%s.so", nm);
+            }
+            b->nunknown = AC_MAX_IMPLICIT_LAYERS;
+            b->ids[0] = id[0];
+            b->extra[0] = id[1];
+            b->nextra = 1;
+            CHECK(partial_log_lines(NULL, NULL, 0) == 0,
+                  "a complete scan doesn't repeat a layer that a partial "
+                  "scan reported");
+            CHECK(b->nunknown == 2 && b->nextra == 0 &&
+                  partial_log_lines(NULL, NULL, 0) == 0,
+                  "it then becomes the baseline");
+            ac_implicit_baseline_store(b, id, 1);
+            CHECK(partial_log_lines(NULL, NULL, 0) == 1,
+                  "a layer in neither list is still logged");
+            if (pid > 0)
+                reap(pid);
         }
         memset(b, 0, sizeof(*b));
     }
