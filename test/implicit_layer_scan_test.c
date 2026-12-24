@@ -37,6 +37,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 
 /* Stands in for the module, so that the periodic check can run. */
@@ -245,13 +246,14 @@ static struct ac_implicit_scan scan_in_root(const char *root, const char *dir,
     return s;
 }
 
-/* scan_in_root("/", dir) with only `nfds` free file descriptors. */
+/* scan_in_root("/", dir) with only `nfds` (at most 7) free file
+ * descriptors. */
 static struct ac_implicit_scan scan_with_fds(const char *dir, int nfds,
                                              struct ac_implicit_layer *out)
 {
     struct ac_implicit_scan s = { .incomplete = 0 };
     struct rlimit saved, low;
-    int fds[4], i;
+    int fds[8], i;
 
     /* The descriptor after the last one allowed is the new limit. */
     for (i = 0; i <= nfds; i++)
@@ -590,7 +592,12 @@ int main(void)
         CHECK(s.incomplete && s.count == 0 &&
               strstr(g_implicit_scan_why, "manifest") != NULL,
               "so is one named directly in the search path");
+        /* Found with the third, but reading it takes a fourth. */
         s = scan_with_fds(evil, 3, layers);
+        CHECK(s.incomplete && s.count == 0 &&
+              strstr(g_implicit_scan_why, "manifest") != NULL,
+              "a manifest that is found but can't be read is inconclusive");
+        s = scan_with_fds(evil, 4, layers);
         CHECK(!s.incomplete && s.count == 1,
               "one more descriptor is enough to read it");
 
@@ -817,6 +824,44 @@ int main(void)
         close(cwd);
     }
 
+    /* --- Files that must not be opened, or not read. --- */
+    {
+        char dir[PATH_MAX], fifo[PATH_MAX + 16], ev[512];
+        char *envp[] = { env_home, env_add, NULL };
+        int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        int fd;
+
+        /* A FIFO stands in for a device: neither is a regular file, and
+         * inotify shows whether it was opened. */
+        snprintf(dir, sizeof(dir), "%s/special", tmpdir);
+        snprintf(fifo, sizeof(fifo), "%s/fifo.json", dir);
+        CHECK(mkdir_p(dir) == 0 && mkfifo(fifo, 0600) == 0 && ino >= 0 &&
+              inotify_add_watch(ino, fifo, IN_OPEN) >= 0, "FIFO fixture");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s",
+                 fifo);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && read(ino, ev, sizeof(ev)) < 0 && errno == EAGAIN,
+              "a non-regular file named directly is never opened");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s",
+                 dir);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && read(ino, ev, sizeof(ev)) < 0 && errno == EAGAIN,
+              "nor is one found in a directory");
+        fd = open(fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        CHECK(fd >= 0 && read(ino, ev, sizeof(ev)) > 0,
+              "control: inotify does see an open");
+        if (fd >= 0)
+            close(fd);
+        if (ino >= 0)
+            close(ino);
+
+        CHECK(unlink(fifo) == 0 && symlink("/proc/version", fifo) == 0,
+              "link into /proc");
+        n = scan_child(envp, layers);
+        CHECK(n == -1 && strstr(g_implicit_scan_why, "/proc") != NULL,
+              "a file in /proc is not read, and makes the scan inconclusive");
+    }
+
     /* --- XDG variables, split and joined as the loader does it. --- */
     {
         static const char *const vars[] = {
@@ -936,7 +981,7 @@ int main(void)
             pid_t pid;
 
             snprintf(env_add, sizeof(env_add),
-                     "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s", evil, xdg_layer_dir);
+                     "VK_IMPLICIT_LAYER_PATH=%s:%s", evil, xdg_layer_dir);
             pid = spawn_with_env(envp);
             CHECK(pid > 0 && proc_starttime(pid, &b->starttime) == 0,
                   "process for the periodic check");

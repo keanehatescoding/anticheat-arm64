@@ -4328,9 +4328,10 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
                                         int dirfd, const char *path,
                                         struct ac_implicit_scan *s)
 {
-    const int flags = O_RDONLY | O_NONBLOCK;
-    int fd;
+    int pathfd, fd;
+    char self[64];
     struct stat st;
+    struct statfs sfs;
     char *buf;
     size_t n = 0;
     ssize_t r;
@@ -4341,19 +4342,39 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
         return;
     }
     s->manifests++;
-    fd = dirfd >= 0 ? ac_target_openat(t, dirfd, path, flags)
-                    : ac_target_open(t, path, flags);
-    if (fd < 0) {
+    /* The target chooses this path, and opening a device can be enough to
+     * act on it: /dev/watchdog starts a countdown to a reset. O_PATH only
+     * locates the file, so its type is known before it is really opened. */
+    pathfd = dirfd >= 0 ? ac_target_openat(t, dirfd, path, O_PATH)
+                        : ac_target_open(t, path, O_PATH);
+    if (pathfd < 0) {
         ac_implicit_scan_open_failed(s, errno, "a manifest could not be opened");
         return;
     }
-    if (fstat(fd, &st) != 0) {
-        close(fd);
+    if (fstat(pathfd, &st) != 0 || fstatfs(pathfd, &sfs) != 0) {
+        close(pathfd);
         ac_implicit_scan_incomplete(s, "a manifest could not be inspected");
         return;
     }
     if (!S_ISREG(st.st_mode)) {
-        close(fd);
+        close(pathfd);
+        return;
+    }
+    /* These count as regular files, but reading one can block for good and
+     * take data from its real reader (/proc/kmsg, trace_pipe). The loader
+     * may still read a manifest here, such as a process's cmdline. */
+    if (sfs.f_type == PROC_SUPER_MAGIC || sfs.f_type == TRACEFS_MAGIC) {
+        close(pathfd);
+        ac_implicit_scan_incomplete(s, "a manifest is in /proc or tracefs");
+        return;
+    }
+    /* Reopens that same file, whatever the path leads to by now. Failing
+     * here is never the target's answer: the file does exist. */
+    snprintf(self, sizeof(self), "/proc/self/fd/%d", pathfd);
+    fd = open(self, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    close(pathfd);
+    if (fd < 0) {
+        ac_implicit_scan_incomplete(s, "a manifest could not be opened");
         return;
     }
     /* Checked only once a real manifest file is in hand: stopping silently
