@@ -479,9 +479,14 @@ human reviewing it isn't relying on the name check alone.
 **A scan that can't be completed is reported as inconclusive, not clean.**
 Some causes are under the target's control, so each process's scan has fixed
 limits: 64 layers, 1,024 manifest files and 16,384 directory entries. Beyond
-any of them, or when a directory or manifest can't be read, the CLI and the
-periodic check say why the scan is inconclusive and still name the layers
-found up to that point. The periodic check gives that warning once per
+any of them, or when a directory or manifest can't be read (a manifest of
+64 KiB or more is only read in part), the CLI and the periodic check say why
+the scan is inconclusive and still name the layers found up to that point.
+The limits cover all the directories together: once one is reached, the
+remaining directories are not searched. Paths are followed inside the
+process's own root, absolute symlinks included. Entries the loader can't
+open either, such as missing files and symlink loops, are skipped. The
+periodic check gives the inconclusive warning once per
 process; a partial scan can add a new layer to the process's baseline (and
 warn about it), but never creates a baseline or removes anything from one.
 

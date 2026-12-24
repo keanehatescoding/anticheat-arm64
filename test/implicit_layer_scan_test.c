@@ -15,6 +15,11 @@
  *    layers, stops the scan at a fixed limit.
  *  - a path the loader can open is scanned even when it is already at the
  *    kernel's path-length or symlink limit.
+ *  - a manifest we can't open, or too large to read in full, is
+ *    inconclusive; one the loader can't open either is skipped.
+ *  - absolute symlinks and ".." are followed inside the target's root.
+ *  - a new layer seen by partial scans is logged once, even when the
+ *    baseline is full.
  *  - a search-path variable too long to read in full is inconclusive with
  *    a reason.
  *
@@ -31,6 +36,7 @@
 #undef main
 
 #include <ftw.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 /* Fixture paths are built from a mkdtemp() dir far shorter than PATH_MAX;
@@ -172,6 +178,89 @@ static int scan_child(char *const envp[], struct ac_implicit_layer *out)
     n = ac_scan_active_implicit_layers(pid, out, AC_MAX_IMPLICIT_LAYERS);
     reap(pid);
     return n;
+}
+
+/* A manifest whose file is exactly `size` bytes, padded at the end. */
+static int write_padded_manifest(const char *dir, const char *name, long size)
+{
+    char path[PATH_MAX];
+    FILE *f;
+
+    if (write_manifest(dir, "big.json", name) != 0)
+        return -1;
+    snprintf(path, sizeof(path), "%s/big.json", dir);
+    f = fopen(path, "a");
+    if (!f)
+        return -1;
+    while (ftell(f) < size)
+        fputc(' ', f);
+    return fclose(f);
+}
+
+/* Run the directory scan alone, with `root` as the target's root. */
+static struct ac_implicit_scan scan_in_root(const char *root, const char *dir,
+                                            struct ac_implicit_layer *out)
+{
+    struct ac_implicit_scan s = { .layers = out };
+    struct ac_target_fs t = { .pid = getpid(), .cwdfd = -1 };
+
+    t.rootfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    g_implicit_scan_why = "";
+    if (t.rootfd < 0)
+        s.incomplete = s.stop = 1;
+    else
+        ac_scan_implicit_layer_dir(&t, dir, &s);
+    if (t.rootfd >= 0)
+        close(t.rootfd);
+    return s;
+}
+
+/* scan_in_root("/", dir) with only `nfds` free file descriptors. */
+static struct ac_implicit_scan scan_with_fds(const char *dir, int nfds,
+                                             struct ac_implicit_layer *out)
+{
+    struct ac_implicit_scan s = { .incomplete = 0 };
+    struct rlimit saved, low;
+    int fds[4], i;
+
+    /* The descriptor after the last one allowed is the new limit. */
+    for (i = 0; i <= nfds; i++)
+        fds[i] = open("/", O_PATH | O_CLOEXEC);
+    i = fds[nfds];
+    if (i < 0 || getrlimit(RLIMIT_NOFILE, &saved) != 0)
+        return s;
+    low = saved;
+    low.rlim_cur = (rlim_t)i;
+    for (i = 0; i <= nfds; i++)
+        close(fds[i]);
+    if (setrlimit(RLIMIT_NOFILE, &low) != 0)
+        return s;
+    s = scan_in_root("/", dir, out);
+    (void)setrlimit(RLIMIT_NOFILE, &saved);
+    return s;
+}
+
+/* Lines check_implicit_layers_partial() logs for ids[0..n). */
+static int partial_log_lines(const struct ac_prot_item *item,
+                             const struct ac_implicit_layer_id *ids,
+                             unsigned int n)
+{
+    FILE *f = tmpfile();
+    int saved = dup(STDERR_FILENO), c, lines = 0;
+
+    if (!f || saved < 0)
+        return -1;
+    fflush(stderr);
+    dup2(fileno(f), STDERR_FILENO);
+    check_implicit_layers_partial(item, 7, ids, n, "test layers");
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    rewind(f);
+    while ((c = fgetc(f)) != EOF)
+        lines += c == '\n';
+    fclose(f);
+    return lines;
 }
 
 int main(void)
@@ -356,6 +445,141 @@ int main(void)
               "layer behind the longest allowed symlink chain is found");
     }
 
+    /* --- Manifests that can't be opened or read in full. --- */
+    {
+        char dir[PATH_MAX], path[PATH_MAX];
+        char *envp[] = { env_home, env_add, NULL };
+        struct sockaddr_un sa = { .sun_family = AF_UNIX };
+        struct ac_implicit_scan s;
+        int sock, cwd;
+
+        /* Out of file descriptors: the root and the directory open, the
+         * manifest doesn't. */
+        s = scan_with_fds(evil, 2, layers);
+        CHECK(s.incomplete && s.count == 0 &&
+              strstr(g_implicit_scan_why, "manifest") != NULL,
+              "a manifest we have no descriptor for is inconclusive");
+        snprintf(path, sizeof(path), "%s/evil.json", evil);
+        s = scan_with_fds(path, 1, layers);
+        CHECK(s.incomplete && s.count == 0 &&
+              strstr(g_implicit_scan_why, "manifest") != NULL,
+              "so is one named directly in the search path");
+        s = scan_with_fds(evil, 3, layers);
+        CHECK(!s.incomplete && s.count == 1,
+              "one more descriptor is enough to read it");
+
+        snprintf(dir, sizeof(dir), "%s/unloadable", tmpdir);
+        CHECK(mkdir_p(dir) == 0, "unloadable-entries directory");
+        snprintf(path, sizeof(path), "%s/dangling.json", dir);
+        CHECK(symlink("/nonexistent/x.json", path) == 0, "dangling symlink");
+        snprintf(path, sizeof(path), "%s/loop.json", dir);
+        CHECK(symlink("loop.json", path) == 0, "looping symlink");
+        /* Bound by a relative name: $TMPDIR may be too long for sun_path. */
+        sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "sock.json");
+        cwd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        CHECK(cwd >= 0 && chdir(dir) == 0 &&
+              bind(sock, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+              fchdir(cwd) == 0, "socket named *.json");
+        close(cwd);
+        close(sock);
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s",
+                 dir, evil);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_EVIL"),
+              "entries the loader can't open either don't make the scan "
+              "inconclusive");
+
+        snprintf(dir, sizeof(dir), "%s/big", tmpdir);
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s", dir);
+        CHECK(mkdir_p(dir) == 0 &&
+              write_padded_manifest(dir, "VK_LAYER_AC_TEST_BIG",
+                                    AC_MANIFEST_MAX_BYTES - 1) == 0,
+              "largest-manifest fixture");
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_BIG"),
+              "the largest manifest that fits is read in full");
+        CHECK(write_padded_manifest(dir, "VK_LAYER_AC_TEST_BIG",
+                                    AC_MANIFEST_MAX_BYTES) == 0,
+              "oversized-manifest fixture");
+        n = scan_child(envp, layers);
+        CHECK(n == -1 && strstr(g_implicit_scan_why, "too large") != NULL &&
+              has_layer(layers, (int)g_implicit_scan_partial,
+                        "VK_LAYER_AC_TEST_BIG"),
+              "one byte more is inconclusive, and what was read is reported");
+    }
+
+    /* --- Symlinks and ".." inside the target's root. --- */
+    {
+        char root[PATH_MAX], path[PATH_MAX], dir[PATH_MAX];
+        struct ac_implicit_scan s;
+        char *envp[] = { env_home, env_add, NULL };
+        int cwd;
+
+        snprintf(root, sizeof(root), "%s/rootfs", tmpdir);
+        snprintf(dir, sizeof(dir), "%s/ac171-real", root);
+        CHECK(mkdir_p(dir) == 0 &&
+              write_manifest(dir, "in.json", "VK_LAYER_AC_TEST_INROOT") == 0,
+              "container-root fixture");
+        /* Absolute links that only exist below this root. */
+        snprintf(path, sizeof(path), "%s/dirlink", root);
+        CHECK(symlink("/ac171-real", path) == 0, "directory link");
+        snprintf(dir, sizeof(dir), "%s/links", root);
+        snprintf(path, sizeof(path), "%s/file.json", dir);
+        CHECK(mkdir_p(dir) == 0 &&
+              symlink("/ac171-real/in.json", path) == 0, "manifest link");
+        s = scan_in_root(root, "/dirlink", layers);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_INROOT"),
+              "an absolute directory symlink is followed inside the "
+              "target's root");
+        s = scan_in_root(root, "/links", layers);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_INROOT"),
+              "so is an absolute manifest symlink");
+        s = scan_in_root(root, "/links/file.json", layers);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_INROOT"),
+              "so is one named directly in the search path");
+
+        /* A magic link can't be followed from here: not clean. */
+        s = scan_in_root("/", "/proc/self/cwd", layers);
+        CHECK(s.incomplete, "a /proc magic link is inconclusive, not clean");
+
+        CHECK(ac_path_in_root("/", "/a/b") != NULL &&
+              strcmp(ac_path_in_root("/", "/a/b"), "/a/b") == 0 &&
+              strcmp(ac_path_in_root("/jail", "/jail/b"), "/b") == 0 &&
+              strcmp(ac_path_in_root("/jail", "/jail"), "/") == 0 &&
+              ac_path_in_root("/jail", "/jailbreak") == NULL &&
+              ac_path_in_root("/jail", "/") == NULL,
+              "working directory is mapped to a path inside the root");
+
+        /* Relative entries, from the target's working directory. */
+        snprintf(dir, sizeof(dir), "%s/work", tmpdir);
+        snprintf(path, sizeof(path), "%s/work/abs", tmpdir);
+        CHECK(mkdir_p(dir) == 0 && symlink(evil, path) == 0,
+              "working-directory fixture");
+        cwd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        CHECK(cwd >= 0 && chdir(dir) == 0, "enter the working directory");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=abs");
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_EVIL"),
+              "a relative entry that is an absolute symlink is followed");
+        snprintf(env_add, sizeof(env_add),
+                 "VK_ADD_IMPLICIT_LAYER_PATH=../evil");
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_EVIL"),
+              "a relative entry that leaves the working directory is "
+              "followed");
+        CHECK(unlink(path) == 0 && rmdir(dir) == 0,
+              "delete the working directory");
+        n = scan_child(envp, layers);
+        CHECK(n == -1, "a relative entry that can't be followed from a "
+                       "deleted working directory is inconclusive");
+        CHECK(fchdir(cwd) == 0, "leave the working directory");
+        close(cwd);
+    }
+
     /* --- Partial scans in the periodic check. --- */
     {
         struct ac_prot_item item;
@@ -378,6 +602,32 @@ int main(void)
               "a partial scan adds a new layer to the baseline");
         check_implicit_layers_partial(&item, 7, id, 1, "A");
         CHECK(b->nunknown == 2, "a partial scan removes nothing from it");
+
+        /* A full baseline: new layers are still logged, but only once. */
+        {
+            static struct ac_implicit_layer_id full[AC_MAX_IMPLICIT_LAYERS];
+            static struct ac_implicit_layer_id other[AC_MAX_IMPLICIT_LAYERS];
+            const unsigned int max = AC_MAX_IMPLICIT_LAYERS;
+
+            for (i = 0; i < AC_MAX_IMPLICIT_LAYERS; i++) {
+                snprintf(full[i].name, sizeof(full[i].name), "full%d", i);
+                snprintf(other[i].name, sizeof(other[i].name), "other%d", i);
+            }
+            ac_implicit_baseline_store(b, full, max);
+            CHECK(partial_log_lines(&item, id, 1) == 1,
+                  "full baseline: a new layer in a partial scan is logged");
+            CHECK(partial_log_lines(&item, id, 1) == 0,
+                  "full baseline: the same partial scan again is not");
+            CHECK(partial_log_lines(&item, id, 2) == 1,
+                  "full baseline: another new layer is logged");
+            CHECK(partial_log_lines(&item, other, max) == 1 &&
+                  partial_log_lines(&item, other, max) == 0,
+                  "more new layers than can be remembered are logged once "
+                  "while the scan stays the same");
+            CHECK(b->nunknown == max &&
+                  memcmp(b->ids, full, sizeof(full)) == 0,
+                  "full baseline: partial scans leave it as it was");
+        }
         memset(b, 0, sizeof(*b));
     }
 

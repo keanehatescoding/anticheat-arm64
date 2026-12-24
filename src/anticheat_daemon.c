@@ -75,11 +75,13 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/syslog.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <linux/limits.h>
+#include <linux/openat2.h>
 
 #include "anticheat.h"
 #include "sha256.h"
@@ -3992,19 +3994,163 @@ static void ac_implicit_scan_stop(struct ac_implicit_scan *s, const char *why)
     s->stop = 1;
 }
 
-/* Parses the implicit-layer manifest `path` (relative to `dirfd`) and
- * appends it to the scan when it has both "name" and "library_path"; one
- * missing either is skipped, not guessed at. Used both for *.json entries
- * of a scanned directory and for manifest files named directly by
- * VK_IMPLICIT_LAYER_PATH / VK_ADD_IMPLICIT_LAYER_PATH (Vulkan-Loader
- * v1.4.326 accepts file entries there). */
-static void ac_scan_implicit_layer_file(int dirfd, const char *path,
+/* The target's filesystem view: its root and working directory. */
+struct ac_target_fs {
+    int pid;
+    int rootfd;
+    int cwdfd;      /* opened when a relative search path needs it, or -1 */
+};
+
+/* openat2() with `resolve`. EAGAIN means a rename or mount elsewhere raced
+ * with a ".." in the path; try a few times. */
+static int ac_openat2(int dirfd, const char *path, int flags, uint64_t resolve)
+{
+    struct open_how how;
+    int fd, tries;
+
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(unsigned int)(flags | O_CLOEXEC);
+    how.resolve = resolve;
+    for (tries = 0; tries < 8; tries++) {
+        fd = (int)syscall(SYS_openat2, dirfd, path, &how, sizeof(how));
+        if (fd >= 0 || (errno != EAGAIN && errno != EINTR))
+            break;
+    }
+    return fd;
+}
+
+/* `cwd` as a path inside `root`, both as /proc shows them (a chroot()ed
+ * process's links carry the chroot's own path). NULL if it is not inside. */
+static const char *ac_path_in_root(const char *root, const char *cwd)
+{
+    size_t len = strlen(root);
+
+    if (root[0] != '/' || cwd[0] != '/')
+        return NULL;
+    if (len == 1)
+        return cwd;
+    if (strncmp(cwd, root, len) != 0)
+        return NULL;
+    if (!cwd[len])
+        return "/";
+    return cwd[len] == '/' ? cwd + len : NULL;
+}
+
+/* Joins the target's working directory and `path` into a path inside the
+ * target's root. -1 when there is no such path: the directory was deleted,
+ * is outside the root, or the result is too long. */
+static int ac_target_cwd_join(const struct ac_target_fs *t, const char *path,
+                              char *out, size_t outsz)
+{
+    char proc[64], root[PATH_MAX], cwd[PATH_MAX];
+    const char *in;
+    struct stat want, got;
+    ssize_t n;
+    int fd, same, len;
+
+    snprintf(proc, sizeof(proc), "/proc/%d/root", t->pid);
+    n = readlink(proc, root, sizeof(root));
+    if (n <= 0 || (size_t)n >= sizeof(root))
+        return -1;
+    root[n] = '\0';
+    snprintf(proc, sizeof(proc), "/proc/%d/cwd", t->pid);
+    n = readlink(proc, cwd, sizeof(cwd));
+    if (n <= 0 || (size_t)n >= sizeof(cwd))
+        return -1;
+    cwd[n] = '\0';
+    in = ac_path_in_root(root, cwd);
+    if (!in)
+        return -1;
+    /* The link is only text: use it if it leads to the same directory. */
+    fd = ac_openat2(t->rootfd, in, O_PATH | O_DIRECTORY, RESOLVE_IN_ROOT);
+    if (fd < 0)
+        return -1;
+    same = fstat(fd, &got) == 0 && fstat(t->cwdfd, &want) == 0 &&
+           got.st_dev == want.st_dev && got.st_ino == want.st_ino;
+    close(fd);
+    if (!same)
+        return -1;
+    len = snprintf(out, outsz, "%s/%s", in, path);
+    return len < 0 || (size_t)len >= outsz ? -1 : 0;
+}
+
+/* Opens `path` the way the target itself would. A plain openat() from the
+ * target's root follows an absolute symlink from the *daemon's* root, so a
+ * link in a container could lead to a different file, or to a missing one
+ * or a loop that the target doesn't have (#171).
+ *
+ * EXDEV means the path could not be followed from here, which says nothing
+ * about the target: a /proc magic link, or a working directory that has no
+ * path inside the target's root. */
+static int ac_target_open(const struct ac_target_fs *t, const char *path,
+                          int flags)
+{
+    char full[PATH_MAX];
+    int fd;
+
+    if (path[0] == '/')
+        return ac_openat2(t->rootfd, path, flags, RESOLVE_IN_ROOT);
+    /* A path that stays below the working directory needs no root. One
+     * that leaves it (EXDEV), by ".." or an absolute symlink, does. */
+    fd = ac_openat2(t->cwdfd, path, flags, RESOLVE_BENEATH);
+    if (fd >= 0 || errno != EXDEV)
+        return fd;
+    if (ac_target_cwd_join(t, path, full, sizeof(full)) != 0) {
+        errno = EXDEV;
+        return -1;
+    }
+    return ac_openat2(t->rootfd, full, flags, RESOLVE_IN_ROOT);
+}
+
+/* The same, for the entry `name` of the search directory `dir`, already
+ * open as `dirfd`. */
+static int ac_target_open_entry(const struct ac_target_fs *t, int dirfd,
+                                const char *dir, const char *name, int flags)
+{
+    char full[PATH_MAX];
+    int fd, len;
+
+    fd = ac_openat2(dirfd, name, flags, RESOLVE_BENEATH);
+    if (fd >= 0 || errno != EXDEV)
+        return fd;
+    len = snprintf(full, sizeof(full), "%s/%s", dir, name);
+    if (len < 0 || (size_t)len >= sizeof(full)) {
+        errno = ENAMETOOLONG;   /* for the loader too: it joins them */
+        return -1;
+    }
+    return ac_target_open(t, full, flags);
+}
+
+/* 1 if a failed ac_target_open() means the loader can't open the path
+ * either: it is missing, or its own shape is the problem (a symlink loop,
+ * too long, a socket or a device with no driver). Treating those as a scan
+ * failure would let a process make every scan inconclusive with one bad
+ * entry while the loader still loads its real layer (#171). Any other
+ * error (EACCES, EMFILE, ENOMEM, EXDEV, EAGAIN from a file lease, ...)
+ * means *we* couldn't look, not that there is nothing there. */
+static int ac_open_error_is_targets(int err)
+{
+    return err == ENOENT || err == ENOTDIR || err == ELOOP ||
+           err == ENAMETOOLONG || err == ENXIO || err == ENODEV;
+}
+
+/* Parses one implicit-layer manifest and appends it to the scan when it
+ * has both "name" and "library_path"; one missing either is skipped, not
+ * guessed at. The file is entry `name` of the directory `dir`, open as
+ * `dirfd`, or `dir` itself when `name` is NULL: a manifest file named
+ * directly by VK_IMPLICIT_LAYER_PATH / VK_ADD_IMPLICIT_LAYER_PATH
+ * (Vulkan-Loader v1.4.326 accepts file entries there). */
+static void ac_scan_implicit_layer_file(const struct ac_target_fs *t,
+                                        int dirfd, const char *dir,
+                                        const char *name,
                                         struct ac_implicit_scan *s)
 {
+    const int flags = O_RDONLY | O_NONBLOCK;
     int fd;
     struct stat st;
     char *buf;
-    ssize_t n;
+    size_t n = 0;
+    ssize_t r;
     struct ac_implicit_layer *layer;
 
     if (s->manifests >= AC_IMPLICIT_SCAN_MAX_MANIFESTS) {
@@ -4012,9 +4158,13 @@ static void ac_scan_implicit_layer_file(int dirfd, const char *path,
         return;
     }
     s->manifests++;
-    fd = openat(dirfd, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
+    fd = name ? ac_target_open_entry(t, dirfd, dir, name, flags)
+              : ac_target_open(t, dir, flags);
+    if (fd < 0) {
+        if (!ac_open_error_is_targets(errno))
+            ac_implicit_scan_incomplete(s, "a manifest could not be opened");
         return;
+    }
     if (fstat(fd, &st) != 0) {
         close(fd);
         ac_implicit_scan_incomplete(s, "a manifest could not be inspected");
@@ -4046,20 +4196,33 @@ static void ac_scan_implicit_layer_file(int dirfd, const char *path,
         ac_implicit_scan_incomplete(s, "out of memory");
         return;
     }
-    n = read(fd, buf, AC_MANIFEST_MAX_BYTES - 1);
+    /* Fill the buffer: a read that uses its last byte, kept for the NUL,
+     * shows that the file is too large. */
+    do {
+        r = read(fd, buf + n, AC_MANIFEST_MAX_BYTES - n);
+        if (r > 0)
+            n += (size_t)r;
+    } while (n < AC_MANIFEST_MAX_BYTES && (r > 0 || (r < 0 && errno == EINTR)));
     close(fd);
-    if (n <= 0) {
+    if (r < 0)
+        ac_implicit_scan_incomplete(s, "a manifest could not be read");
+    if (n == AC_MANIFEST_MAX_BYTES) {
+        /* The loader reads all of it, so the layer it describes may differ
+         * from what the part we hold says. Still report that part. */
+        ac_implicit_scan_incomplete(s, "a manifest is too large to read "
+                                       "in full");
+        n--;
+    }
+    if (n == 0) {
         free(buf);
-        if (n < 0)
-            ac_implicit_scan_incomplete(s, "a manifest could not be read");
         return;
     }
     buf[n] = '\0';
 
     layer = &s->layers[s->count];
     memset(layer, 0, sizeof(*layer));
-    if (json_extract_string(buf, (size_t)n, "name", layer->name, sizeof(layer->name)) &&
-        json_extract_string(buf, (size_t)n, "library_path", layer->library_path,
+    if (json_extract_string(buf, n, "name", layer->name, sizeof(layer->name)) &&
+        json_extract_string(buf, n, "library_path", layer->library_path,
                              sizeof(layer->library_path))) {
         json_extract_disable_env(buf, (size_t)n, layer->disable_env,
                                   sizeof(layer->disable_env));
@@ -4068,10 +4231,11 @@ static void ac_scan_implicit_layer_file(int dirfd, const char *path,
     free(buf);
 }
 
-/* Scans one search-path entry, `dir` relative to `basefd`, for *.json
- * manifests. An entry that is absent, as most are on most machines, is
- * skipped; one that exists but can't be read makes the scan incomplete. */
-static void ac_scan_implicit_layer_dir(int basefd, const char *dir,
+/* Scans one search-path entry of the target for *.json manifests. An entry
+ * that is absent, as most are on most machines, is skipped; one that exists
+ * but can't be read makes the scan incomplete. */
+static void ac_scan_implicit_layer_dir(const struct ac_target_fs *t,
+                                       const char *dir,
                                        struct ac_implicit_scan *s)
 {
     DIR *d;
@@ -4084,27 +4248,28 @@ static void ac_scan_implicit_layer_dir(int basefd, const char *dir,
      * VK_IMPLICIT_LAYER_PATH=/opt/layers/custom.json. A non-.json regular
      * file is NOT a manifest to the loader (it calls opendir on it), so it
      * must not produce a false positive here. */
-    if (fstatat(basefd, dir, &st, 0) == 0 && S_ISREG(st.st_mode) &&
-        strlen(dir) >= 5 && strcmp(dir + strlen(dir) - 5, ".json") == 0) {
-        ac_scan_implicit_layer_file(basefd, dir, s);
-        return;
+    if (strlen(dir) >= 5 && strcmp(dir + strlen(dir) - 5, ".json") == 0) {
+        int is_file;
+
+        fd = ac_target_open(t, dir, O_PATH);
+        if (fd < 0) {
+            if (!ac_open_error_is_targets(errno))
+                ac_implicit_scan_incomplete(s, "a manifest could not be "
+                                               "opened");
+            return;
+        }
+        is_file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+        close(fd);
+        if (is_file) {
+            ac_scan_implicit_layer_file(t, -1, dir, NULL, s);
+            return;
+        }
     }
 
-    fd = openat(basefd, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    fd = ac_target_open(t, dir, O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
-        /* Optional directories are allowed to be missing. ELOOP and
-         * ENAMETOOLONG are properties of the path itself, so the loader
-         * can't open it either and skips it: treating them as a scan
-         * failure would let a process list a self-referencing symlink in
-         * VK_ADD_IMPLICIT_LAYER_PATH and make the whole scan inconclusive
-         * while the loader still loads its real layer (#171). That only
-         * holds because `dir` is resolved from an open directory: a
-         * "/proc/<pid>/root" prefix would add its own length and one more
-         * symlink, and could push a path the loader opens over either
-         * limit. Anything else (EACCES, EMFILE, ENOMEM, ...) means *we*
-         * couldn't look, not that there is nothing there. */
-        if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP &&
-            errno != ENAMETOOLONG)
+        /* Optional directories are allowed to be missing. */
+        if (!ac_open_error_is_targets(errno))
             ac_implicit_scan_incomplete(s, "a layer directory could not be read");
         return;
     }
@@ -4139,7 +4304,7 @@ static void ac_scan_implicit_layer_dir(int basefd, const char *dir,
          * Following symlinks keeps detection parity with the loader; the
          * FIFO/special-file risk holds through a symlink too and is still
          * closed by the S_ISREG gate below. */
-        ac_scan_implicit_layer_file(fd, de->d_name, s);
+        ac_scan_implicit_layer_file(t, fd, dir, de->d_name, s);
     }
     if (!s->stop && errno != 0)
         ac_implicit_scan_incomplete(s, "a layer directory could not be read");
@@ -4293,7 +4458,7 @@ static int ac_split_path_list(const char *list, const char *suffix,
     return 0;
 }
 
-/* Opens /proc/<pid>/root or /proc/<pid>/cwd as a base for openat(). */
+/* Opens /proc/<pid>/root or /proc/<pid>/cwd for struct ac_target_fs. */
 static int ac_open_target_dir(int pid, const char *which)
 {
     char path[64];
@@ -4311,7 +4476,7 @@ static int ac_scan_active_implicit_layers(int pid,
 {
     struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
     struct ac_implicit_scan scan = { .layers = found };
-    int rootfd, cwdfd = -1;
+    struct ac_target_fs t = { .pid = pid, .rootfd = -1, .cwdfd = -1 };
     unsigned int nactive = 0, i;
     char home[PATH_MAX] = "";
     char dirs[256][PATH_MAX];
@@ -4497,31 +4662,23 @@ static int ac_scan_active_implicit_layers(int pid,
      * /proc/<pid>/root is "/" when both share a view, so this is a no-op
      * there. Relative entries (e.g. from VK_IMPLICIT_LAYER_PATH) are
      * resolved against the target's working directory. */
-    rootfd = ac_open_target_dir(pid, "root");
+    t.rootfd = ac_open_target_dir(pid, "root");
     for (j = 0; j < ndirs && !scan.stop; j++) {
-        const char *rel = dirs[j];
-        int basefd = rootfd;
+        int relative = dirs[j][0] != '/';
 
-        if (rel[0] == '/') {
-            rel += strspn(rel, "/");
-            if (!rel[0])
-                rel = ".";
-        } else {
-            if (cwdfd < 0)
-                cwdfd = ac_open_target_dir(pid, "cwd");
-            basefd = cwdfd;
-        }
-        if (basefd < 0) {
+        if (relative && t.cwdfd < 0)
+            t.cwdfd = ac_open_target_dir(pid, "cwd");
+        if (t.rootfd < 0 || (relative && t.cwdfd < 0)) {
             ac_implicit_scan_incomplete(&scan, "the process's root or working "
                                                "directory could not be opened");
             continue;
         }
-        ac_scan_implicit_layer_dir(basefd, rel, &scan);
+        ac_scan_implicit_layer_dir(&t, dirs[j], &scan);
     }
-    if (rootfd >= 0)
-        close(rootfd);
-    if (cwdfd >= 0)
-        close(cwdfd);
+    if (t.rootfd >= 0)
+        close(t.rootfd);
+    if (t.cwdfd >= 0)
+        close(t.cwdfd);
 
     for (i = 0; i < scan.count && nactive < outcap; i++) {
         if (found[i].disable_env[0]) {
@@ -4629,6 +4786,10 @@ struct ac_implicit_layer_baseline {
     unsigned int       count;
     unsigned int       nunknown;        /* number of unrecognized layer ids below */
     struct ac_implicit_layer_id ids[AC_MAX_IMPLICIT_LAYERS];
+    /* Layers partial scans reported while ids[] was full, so that they are
+     * not reported again every cycle. */
+    unsigned int       nextra;
+    struct ac_implicit_layer_id extra[AC_MAX_IMPLICIT_LAYERS];
     int                in_use;
 };
 static struct ac_implicit_layer_baseline g_implicit_layer_baseline[AC_MAX_PROTS];
@@ -4673,6 +4834,35 @@ static void ac_implicit_baseline_store(struct ac_implicit_layer_baseline *b,
     for (k = n; k < AC_MAX_IMPLICIT_LAYERS; k++)
         memset(&b->ids[k], 0, sizeof(b->ids[k]));
     b->nunknown = n;
+    b->nextra = 0;
+}
+
+/* Remember cur[0..n), at most AC_MAX_IMPLICIT_LAYERS layers of which some
+ * are new, after a partial scan. Nothing leaves ids[]; what doesn't fit
+ * there goes to extra[]. If that is full as well it starts over with this
+ * scan's layers, which always fit, so an unchanged scan stays quiet. */
+static void ac_implicit_baseline_add(struct ac_implicit_layer_baseline *b,
+                                     const struct ac_implicit_layer_id *cur,
+                                     unsigned int n)
+{
+    unsigned int i, pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < n; i++) {
+            if (!ac_implicit_ids_have_new(&cur[i], 1, b->ids, b->nunknown) ||
+                !ac_implicit_ids_have_new(&cur[i], 1, b->extra, b->nextra))
+                continue;
+            if (b->nunknown < AC_MAX_IMPLICIT_LAYERS)
+                b->ids[b->nunknown++] = cur[i];
+            else if (b->nextra < AC_MAX_IMPLICIT_LAYERS)
+                b->extra[b->nextra++] = cur[i];
+            else
+                break;
+        }
+        if (i == n)
+            return;
+        b->nextra = 0;
+    }
 }
 
 static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
@@ -4731,14 +4921,13 @@ static void check_implicit_layers_partial(const struct ac_prot_item *item,
     if (!b)
         return;
     for (i = 0; i < n; i++) {
-        if (!ac_implicit_ids_have_new(&ids[i], 1, b->ids, b->nunknown))
-            continue;
-        fresh = 1;
-        if (b->nunknown < AC_MAX_IMPLICIT_LAYERS)
-            b->ids[b->nunknown++] = ids[i];
+        if (ac_implicit_ids_have_new(&ids[i], 1, b->ids, b->nunknown) &&
+            ac_implicit_ids_have_new(&ids[i], 1, b->extra, b->nextra))
+            fresh = 1;
     }
     if (!fresh)
         return;
+    ac_implicit_baseline_add(b, ids, n);
     b->count = b->nunknown;
     logmsg(LOG_WARNING, "pid %d (%.*s): new unrecognized implicit Vulkan "
            "layer(s) active, scan incomplete (%s) -- not in the known-overlay "
