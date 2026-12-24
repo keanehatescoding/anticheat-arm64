@@ -336,6 +336,8 @@ static int leave_deep_dir(int made)
     return 0;
 }
 
+static char logged[16384];      /* what partial_log_lines() last saw */
+
 /* Lines logged by one periodic check, or for ids[0..n) by
  * check_implicit_layers_partial() when `item` is not NULL. */
 static int partial_log_lines(const struct ac_prot_item *item,
@@ -344,21 +346,26 @@ static int partial_log_lines(const struct ac_prot_item *item,
 {
     FILE *f = tmpfile();
     int saved = dup(STDERR_FILENO), c, lines = 0;
+    size_t n_logged = 0;
 
     if (!f || saved < 0)
         return -1;
     fflush(stderr);
     dup2(fileno(f), STDERR_FILENO);
     if (item)
-        check_implicit_layers_partial(item, 7, ids, n, "test layers");
+        check_implicit_layers_partial(item, 7, ids, n);
     else
         check_implicit_layers_periodic();
     fflush(stderr);
     dup2(saved, STDERR_FILENO);
     close(saved);
     rewind(f);
-    while ((c = fgetc(f)) != EOF)
+    while ((c = fgetc(f)) != EOF) {
         lines += c == '\n';
+        if (n_logged < sizeof(logged) - 1)
+            logged[n_logged++] = (char)c;
+    }
+    logged[n_logged] = '\0';
     fclose(f);
     return lines;
 }
@@ -504,16 +511,16 @@ int main(void)
               "too many non-layer .json files stop the scan with a reason");
     }
 
-    /* --- Paths exactly at the kernel's limits, which the loader opens. --- */
+    /* --- Paths exactly at the loader's and the kernel's limits. --- */
     {
         char deep[PATH_MAX], link_to[PATH_MAX], link_at[PATH_MAX];
         struct stat st;
         char *envp[] = { env_home, env_add, NULL };
 
-        /* Leaves room for "/a.json" and nothing like a /proc prefix. */
+        /* Leaves room for "/a.json" in the loader's buffer. */
         snprintf(deep, sizeof(deep), "%s", tmpdir);
-        while ((off = strlen(deep)) < PATH_MAX - 11) {
-            size_t part = PATH_MAX - 11 - off;
+        while ((off = strlen(deep)) < AC_LOADER_PATH_BUF - 8) {
+            size_t part = AC_LOADER_PATH_BUF - 8 - off;
 
             if (part > 201)
                 part = part < 203 ? 100 : 201;
@@ -527,7 +534,26 @@ int main(void)
         snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s", deep);
         n = scan_child(envp, layers);
         CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_DEEP"),
-              "layer in a directory at the path-length limit is found");
+              "layer at the loader's path-length limit is found");
+        CHECK(write_manifest(deep, "ab.json", "VK_LAYER_AC_TEST_OVER") == 0,
+              "over-limit fixture");
+        n = scan_child(envp, layers);
+        CHECK(n == -1 && strstr(g_implicit_scan_why, "too long") != NULL &&
+              has_layer(layers, (int)g_implicit_scan_partial,
+                        "VK_LAYER_AC_TEST_DEEP") &&
+              !has_layer(layers, (int)g_implicit_scan_partial,
+                         "VK_LAYER_AC_TEST_OVER"),
+              "one byte more is inconclusive, and that layer not reported");
+        snprintf(env_add, sizeof(env_add),
+                 "VK_ADD_IMPLICIT_LAYER_PATH=%s/a.json", deep);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_DEEP"),
+              "manifest named by a path at that limit is found");
+        snprintf(env_add, sizeof(env_add),
+                 "VK_ADD_IMPLICIT_LAYER_PATH=%s/ab.json", deep);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && !has_layer(layers, n, "VK_LAYER_AC_TEST_OVER"),
+              "one named by a longer path is skipped, as the loader does");
 
         /* 40 symlinks in a row is the most the kernel follows. */
         snprintf(link_at, sizeof(link_at), "%s", evil);
@@ -758,6 +784,39 @@ int main(void)
         close(t.rootfd);
     }
 
+    /* --- Entries that end in .json, or only nearly do. --- */
+    {
+        char dir[PATH_MAX];
+        char *envp[] = { env_home, env_add, NULL };
+        int cwd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+
+        snprintf(dir, sizeof(dir), "%s/dir.json", tmpdir);
+        CHECK(cwd >= 0 && mkdir_p(dir) == 0 &&
+              write_manifest(dir, "in.json", "VK_LAYER_AC_TEST_IN") == 0 &&
+              write_manifest(dir, "dir.json", "VK_LAYER_AC_TEST_TWICE") == 0,
+              "directory named *.json");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s",
+                 dir);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && !has_layer(layers, n, "VK_LAYER_AC_TEST_IN") &&
+              !has_layer(layers, n, "VK_LAYER_AC_TEST_TWICE"),
+              "a directory named *.json is not listed");
+        snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s/",
+                 dir);
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_IN"),
+              "it is when the entry ends in a slash");
+        CHECK(chdir(tmpdir) == 0, "enter its parent");
+        snprintf(env_add, sizeof(env_add),
+                 "VK_ADD_IMPLICIT_LAYER_PATH=dir.json");
+        n = scan_child(envp, layers);
+        CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_TWICE") &&
+              !has_layer(layers, n, "VK_LAYER_AC_TEST_IN"),
+              "a bare x.json is looked for as x.json/x.json too");
+        CHECK(fchdir(cwd) == 0, "leave it");
+        close(cwd);
+    }
+
     /* --- XDG variables, split and joined as the loader does it. --- */
     {
         static const char *const vars[] = {
@@ -821,16 +880,16 @@ int main(void)
         item.pid = 4194304;
         snprintf(id[0].name, sizeof(id[0].name), "A");
         snprintf(id[1].name, sizeof(id[1].name), "B");
-        check_implicit_layers_partial(&item, 7, id, 2, "A, B");
+        check_implicit_layers_partial(&item, 7, id, 2);
         CHECK(!b->in_use, "a partial scan does not create a baseline");
         b->in_use = b->have_starttime = 1;
         b->pid = item.pid;
         b->starttime = 7;
         ac_implicit_baseline_store(b, id, 1);
-        check_implicit_layers_partial(&item, 7, id, 2, "A, B");
+        check_implicit_layers_partial(&item, 7, id, 2);
         CHECK(b->nunknown == 2 && strcmp(b->ids[1].name, "B") == 0,
               "a partial scan adds a new layer to the baseline");
-        check_implicit_layers_partial(&item, 7, id, 1, "A");
+        check_implicit_layers_partial(&item, 7, id, 1);
         CHECK(b->nunknown == 2, "a partial scan removes nothing from it");
 
         /* A full baseline: new layers are still logged, but only once. */
@@ -850,10 +909,21 @@ int main(void)
                   "full baseline: the same partial scan again is not");
             CHECK(partial_log_lines(&item, id, 2) == 1,
                   "full baseline: another new layer is logged");
-            CHECK(partial_log_lines(&item, other, max) == 1 &&
-                  partial_log_lines(&item, other, max) == 0,
-                  "more new layers than can be remembered are logged once "
-                  "while the scan stays the same");
+            CHECK(partial_log_lines(&item, other, max) > 1 &&
+                  strstr(logged, "other0 []") && strstr(logged, "other63 []"),
+                  "every one of many new layers is logged");
+            CHECK(partial_log_lines(&item, other, max) == 0,
+                  "but not again while the scan stays the same");
+            for (i = 0; i < 3; i++) {
+                memset(&other[i], 'a' + i, sizeof(other[i]));
+                other[i].name[sizeof(other[i].name) - 1] = '\0';
+                other[i].lib[sizeof(other[i].lib) - 1] = '\0';
+            }
+            CHECK(partial_log_lines(&item, other, 3) == 3 &&
+                  strstr(logged, other[0].name) &&
+                  strstr(logged, other[1].name) &&
+                  strstr(logged, other[2].name),
+                  "the longest names are logged in full");
             CHECK(b->nunknown == max &&
                   memcmp(b->ids, full, sizeof(full)) == 0,
                   "full baseline: partial scans leave it as it was");

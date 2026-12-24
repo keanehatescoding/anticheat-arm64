@@ -116,10 +116,13 @@ static void die(const char *fmt, ...)
     exit(1);
 }
 
+/* Longest log message, including its NUL: logmsg() cuts anything longer. */
+#define AC_LOGMSG_BUF 512
+
 static void logmsg(int pri, const char *fmt, ...)
 {
     va_list ap;
-    char buf[512];
+    char buf[AC_LOGMSG_BUF];
 
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -3841,6 +3844,9 @@ static int ac_vk_layer_check_interval(void)
  * Reaching a limit makes the scan inconclusive. */
 #define AC_IMPLICIT_SCAN_MAX_ENTRIES   16384
 #define AC_IMPLICIT_SCAN_MAX_MANIFESTS 1024
+/* The loader's buffer for a manifest's path, including the NUL
+ * (add_data_files(), the same from v1.2.131 to v1.4.326). */
+#define AC_LOADER_PATH_BUF 2048
 
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
@@ -4416,29 +4422,25 @@ static void ac_scan_implicit_layer_dir(struct ac_target_fs *t,
 {
     DIR *d;
     struct dirent *de;
-    struct stat st;
+    size_t dirlen = strlen(dir);
     int fd;
 
-    /* A path that is itself a regular .json file is treated as a single
-     * manifest entry -- the loader accepts
-     * VK_IMPLICIT_LAYER_PATH=/opt/layers/custom.json. A non-.json regular
-     * file is NOT a manifest to the loader (it calls opendir on it), so it
-     * must not produce a false positive here. */
-    if (strlen(dir) >= 5 && strcmp(dir + strlen(dir) - 5, ".json") == 0) {
-        int is_file;
+    /* An entry that ends in .json is one manifest to the loader, never a
+     * directory to list. Any other is only ever a directory. */
+    if (dirlen >= 5 && strcmp(dir + dirlen - 5, ".json") == 0) {
+        if (dirlen >= AC_LOADER_PATH_BUF)
+            return;             /* the loader skips it */
+        /* For a bare "x.json" it tries x.json/x.json first. Only one of the
+         * two can be a file. */
+        if (!strchr(dir, '/')) {
+            char twice[2 * AC_LOADER_PATH_BUF];
 
-        fd = ac_target_open(t, dir, O_PATH);
-        if (fd < 0) {
-            ac_implicit_scan_open_failed(s, errno, "a manifest could not be "
-                                                   "opened");
-            return;
+            snprintf(twice, sizeof(twice), "%s/%s", dir, dir);
+            ac_scan_implicit_layer_file(t, -1, twice, s);
         }
-        is_file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
-        close(fd);
-        if (is_file) {
+        if (!s->stop)
             ac_scan_implicit_layer_file(t, -1, dir, s);
-            return;
-        }
+        return;
     }
 
     fd = ac_target_open(t, dir, O_RDONLY | O_DIRECTORY);
@@ -4463,6 +4465,13 @@ static void ac_scan_implicit_layer_dir(struct ac_target_fs *t,
         }
         if (namelen < 5 || strcmp(de->d_name + namelen - 5, ".json") != 0)
             continue;
+        /* The loader cuts this path short, or uses the bare name, and may
+         * so load some other file. */
+        if (dirlen + 1 + namelen >= AC_LOADER_PATH_BUF) {
+            ac_implicit_scan_incomplete(s, "a manifest path is too long for "
+                                           "the loader");
+            continue;
+        }
         /* Fix #97: two of the scanned directories live under the target
          * process's own home directory (attacker-writable). A `.json`-named
          * FIFO with no writer would hang a plain O_RDONLY open() forever,
@@ -4619,20 +4628,12 @@ static int ac_split_path_list(const char *list, const char *suffix,
 
         if (len >= 5 && strncmp(p + len - 5, ".json", 5) == 0)
             add = "";
-        /* The loader joins them with one slash, and can't open a result
-         * that is too long. Checked before the trimming below, which could
-         * make it fit. */
-        if (len > 0 &&
-            len + strlen(add) - (*add && p[len - 1] == '/') < PATH_MAX) {
-            size_t keep = len;
-
-            /* trim trailing slashes for a clean suffix join, but keep the
-             * root slash: "/" is a real directory, not an empty entry. */
-            while (keep > 1 && p[keep - 1] == '/')
-                keep--;
-            if (*add && keep == 1 && *p == '/')
-                keep = 0;
-            snprintf(full, sizeof(full), "%.*s%s", (int)keep, p, add);
+        /* Joined with one slash and otherwise unchanged, as the loader does
+         * it: "x.json/" is a directory, and "x.json" is not. */
+        if (len > 0 && *add && p[len - 1] == '/')
+            add++;
+        if (len > 0 && len + strlen(add) < PATH_MAX) {
+            snprintf(full, sizeof(full), "%.*s%s", (int)len, p, add);
             if (ac_add_implicit_scan_dir(dirs, ndirs, full) < 0)
                 return -1;
         }
@@ -5077,8 +5078,52 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
     }
 }
 
-/* An inconclusive scan of a protected process: ids[0..n), described by
- * `names`, are the unrecognized layers it did find.
+/* Log ids[0..n), without those that `b` (if not NULL) already has. Takes as
+ * many messages as needed, so that no layer is remembered as reported when
+ * its name was in the part of a message that got cut off. */
+static void log_implicit_layers(const struct ac_prot_item *item,
+                                const struct ac_implicit_layer_baseline *b,
+                                const struct ac_implicit_layer_id *ids,
+                                unsigned int n, const char *how)
+{
+    char head[256], line[AC_LOGMSG_BUF + 2 * AC_MANIFEST_STR_LEN + 32];
+    size_t room, used = 0;
+    unsigned int i;
+
+    snprintf(head, sizeof(head), "pid %d (%.*s): unrecognized implicit Vulkan "
+             "layer(s) active%s, not in the known-overlay allowlist "
+             "(informational only, not a verdict on its own): ",
+             item->pid, AC_MAX_COMM, item->comm, how);
+    room = AC_LOGMSG_BUF - 1 - strlen(head);
+    for (i = 0; i < n; i++) {
+        char one[2 * AC_MANIFEST_STR_LEN + 32];
+        size_t len;
+
+        if (b && !ac_implicit_baseline_lacks(b, &ids[i], 1))
+            continue;
+        len = (size_t)snprintf(one, sizeof(one), "%s [%s]", ids[i].name,
+                               ids[i].lib);
+        if (len > room)     /* on its own line; only the library is cut */
+            snprintf(one, sizeof(one), "(cut off) %s [%s]", ids[i].name,
+                     ids[i].lib);
+        if (used && used + 2 + len > room) {
+            logmsg(LOG_WARNING, "%s%s", head, line);
+            used = 0;
+        }
+        if (used) {
+            memcpy(line + used, ", ", 2);
+            used += 2;
+        }
+        len = strlen(one);
+        memcpy(line + used, one, len + 1);
+        used += len;
+    }
+    if (used)
+        logmsg(LOG_WARNING, "%s%s", head, line);
+}
+
+/* An inconclusive scan of a protected process: ids[0..n) are the
+ * unrecognized layers it did find.
  *
  * Never skip silently (#171): several causes are under the target's own
  * control (its environment, its home directory), so a quiet `continue`
@@ -5090,7 +5135,7 @@ static void implicit_layer_baseline_forget_stale(const struct ac_prot_list *pl)
 static void check_implicit_layers_partial(const struct ac_prot_item *item,
                                           unsigned long long st0,
                                           const struct ac_implicit_layer_id *ids,
-                                          unsigned int n, const char *names)
+                                          unsigned int n)
 {
     struct ac_implicit_layer_baseline *b = NULL;
     unsigned int i;
@@ -5108,22 +5153,18 @@ static void check_implicit_layers_partial(const struct ac_prot_item *item,
                                       AC_ENVIRON_TRUNC_IMPLICIT_LAYER)) {
         logmsg(LOG_WARNING,
                "pid %d (%.*s): implicit Vulkan-layer check inconclusive "
-               "(%s) -- unrecognized layers cannot be ruled out%s%s",
-               item->pid, AC_MAX_COMM, item->comm, g_implicit_scan_why,
-               n ? "; found so far: " : "", names);
+               "(%s) -- unrecognized layers cannot be ruled out",
+               item->pid, AC_MAX_COMM, item->comm, g_implicit_scan_why);
         environ_trunc_mark_warned(item->pid, st0,
                                   AC_ENVIRON_TRUNC_IMPLICIT_LAYER);
+        log_implicit_layers(item, NULL, ids, n, " (scan incomplete)");
+    } else if (b) {
+        log_implicit_layers(item, b, ids, n, " (new, scan incomplete)");
     }
-    if (!b)
-        return;
-    if (!ac_implicit_baseline_lacks(b, ids, n))
-        return;
-    ac_implicit_baseline_add(b, ids, n);
-    b->count = b->nunknown;
-    logmsg(LOG_WARNING, "pid %d (%.*s): new unrecognized implicit Vulkan "
-           "layer(s) active, scan incomplete (%s) -- not in the known-overlay "
-           "allowlist; informational only, not a verdict on its own",
-           item->pid, AC_MAX_COMM, item->comm, names);
+    if (b) {
+        ac_implicit_baseline_add(b, ids, n);
+        b->count = b->nunknown;
+    }
 }
 
 static void check_implicit_layers_periodic(void)
@@ -5148,8 +5189,6 @@ static void check_implicit_layers_periodic(void)
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
         unsigned long long st0 = 0;
         int n, partial;
-        char names[512] = "";
-        size_t noff = 0;
         unsigned int unknown = 0, j, slot = AC_MAX_PROTS, free_slot = AC_MAX_PROTS;
         struct ac_implicit_layer_id cur_ids[AC_MAX_IMPLICIT_LAYERS];
         unsigned int cur_n = 0;
@@ -5169,12 +5208,6 @@ static void check_implicit_layers_periodic(void)
             if (ac_layer_name_known(layers[j].name))
                 continue;
             nm = layers[j].name[0] ? layers[j].name : "(unnamed)";
-            noff += (size_t)snprintf(names + noff,
-                                      noff < sizeof(names) ? sizeof(names) - noff : 0,
-                                      "%s%s [%s]", unknown ? ", " : "", nm,
-                                      layers[j].library_path);
-            if (noff > sizeof(names))
-                noff = sizeof(names);
             if (cur_n < AC_MAX_IMPLICIT_LAYERS) {
                 snprintf(cur_ids[cur_n].name, AC_MANIFEST_STR_LEN, "%.255s", nm);
                 snprintf(cur_ids[cur_n].lib, AC_MANIFEST_STR_LEN, "%.255s",
@@ -5185,8 +5218,7 @@ static void check_implicit_layers_periodic(void)
         }
 
         if (partial) {
-            check_implicit_layers_partial(&pl.items[i], st0, cur_ids, cur_n,
-                                          names);
+            check_implicit_layers_partial(&pl.items[i], st0, cur_ids, cur_n);
             continue;
         }
 
@@ -5234,13 +5266,8 @@ static void check_implicit_layers_periodic(void)
              * pairs: any pair in the current set that wasn't in the
              * baseline, nor already reported by a partial scan, is a
              * change. */
-            if (ac_implicit_baseline_lacks(&g_implicit_layer_baseline[slot],
-                                           cur_ids, cur_n))
-                logmsg(LOG_WARNING, "pid %d (%.*s): %u unrecognized implicit Vulkan "
-                       "layer(s) active (%s) -- not in the known-overlay "
-                       "allowlist; informational only, not a verdict on its own",
-                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                       unknown, names);
+            log_implicit_layers(&pl.items[i], &g_implicit_layer_baseline[slot],
+                                cur_ids, cur_n, " (new)");
         }
         g_implicit_layer_baseline[slot].count = unknown;
         ac_implicit_baseline_store(&g_implicit_layer_baseline[slot], cur_ids, cur_n);
