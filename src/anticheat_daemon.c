@@ -3602,12 +3602,13 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%.*s): LD_PRELOAD=%s%s observed in environment -- "
+        logmsg(LOG_WARNING, "pid %d (%.*s): %sLD_PRELOAD=%s observed in environment -- "
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
                "informational only, not a verdict on its own",
-               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm, val,
-               preload_incomplete ? " (value cut off by environ truncation)" : "");
+               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
+               preload_incomplete ? "(value cut off by environ truncation) " : "",
+               val);
         if (preload_incomplete &&
             !environ_trunc_already_warned(pl.items[i].pid, st0,
                                           AC_ENVIRON_TRUNC_LD_PRELOAD) &&
@@ -3753,13 +3754,13 @@ static void check_vk_layers_periodic(void)
             for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
                 if (!vars[j].found)
                     continue;
-                logmsg(LOG_WARNING, "pid %d (%.*s): %s=%s%s observed in environment -- "
+                logmsg(LOG_WARNING, "pid %d (%.*s): %s%s=%s observed in environment -- "
                        "common for legitimate overlay tools (MangoHud) as well "
                        "as Vulkan-layer-based hooking; informational only, not "
                        "a verdict on its own",
                        pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                       vars[j].name, vars[j].value,
-                       vars[j].incomplete ? " (value cut off by environ truncation)" : "");
+                       vars[j].incomplete ? "(value cut off by environ truncation) " : "",
+                       vars[j].name, vars[j].value);
             }
             if (erc < 0 && found_any &&
                 !environ_trunc_already_warned(pl.items[i].pid, st0,
