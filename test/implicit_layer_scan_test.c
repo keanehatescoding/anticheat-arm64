@@ -23,6 +23,8 @@
  *    baseline is full, and not again by the next complete scan.
  *  - a search-path variable too long to read in full is inconclusive with
  *    a reason.
+ *  - XDG variables are split and joined as the loader does it: a .json
+ *    entry is a manifest, and a path that gets too long is not cut short.
  *
  * Each case execs /bin/sleep with a crafted environment and runs the real
  * ac_scan_active_implicit_layers() against it. Needs no module and no root.
@@ -211,6 +213,7 @@ static int write_padded_manifest(const char *dir, const char *name, long size)
 {
     char path[PATH_MAX];
     FILE *f;
+    long at;
 
     if (write_manifest(dir, "big.json", name) != 0)
         return -1;
@@ -218,9 +221,10 @@ static int write_padded_manifest(const char *dir, const char *name, long size)
     f = fopen(path, "a");
     if (!f)
         return -1;
-    while (ftell(f) < size)
-        fputc(' ', f);
-    return fclose(f);
+    for (at = ftell(f); at >= 0 && at < size; at++)
+        if (fputc(' ', f) == EOF)
+            break;
+    return fclose(f) == 0 && at >= size ? 0 : -1;
 }
 
 /* Run the directory scan alone, with `root` as the target's root. */
@@ -718,6 +722,92 @@ int main(void)
               "remove the deep directory");
         CHECK(fchdir(cwd) == 0, "leave the working directory");
         close(cwd);
+    }
+
+    /* --- A manifest symlink that leaves a renamed search directory, and
+     * the limit on path components. --- */
+    {
+        char dir[PATH_MAX], moved[PATH_MAX], path[PATH_MAX];
+        struct ac_implicit_scan s = { .layers = layers };
+        struct ac_target_fs t = { .pid = getpid(), .cwdfd = -1 };
+        int dirfd;
+
+        snprintf(dir, sizeof(dir), "%s/before", tmpdir);
+        snprintf(moved, sizeof(moved), "%s/after", tmpdir);
+        snprintf(path, sizeof(path), "%s/up.json", dir);
+        CHECK(mkdir_p(dir) == 0 && symlink("../evil/evil.json", path) == 0,
+              "escaping-symlink fixture");
+        t.rootfd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        CHECK(t.rootfd >= 0 && dirfd >= 0 && rename(dir, moved) == 0,
+              "rename the open search directory");
+        ac_scan_implicit_layer_file(&t, dirfd, "up.json", &s);
+        CHECK(!s.incomplete && has_layer(layers, (int)s.count,
+                                         "VK_LAYER_AC_TEST_EVIL"),
+              "a manifest symlink that leaves a renamed directory is "
+              "followed");
+
+        memset(&s, 0, sizeof(s));
+        s.layers = layers;
+        g_implicit_scan_why = "";
+        t.steps = AC_TARGET_WALK_MAX_STEPS;
+        ac_scan_implicit_layer_dir(&t, moved, &s);
+        CHECK(s.stop && strstr(g_implicit_scan_why, "components") != NULL,
+              "too many path components stop the scan with a reason");
+        close(dirfd);
+        close(t.rootfd);
+    }
+
+    /* --- XDG variables, split and joined as the loader does it. --- */
+    {
+        static const char *const vars[] = {
+            "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME"
+        };
+        static char env[AC_ENVIRON_VAL_LEN + 64];
+        char *envp[] = { env_home, env, NULL };
+        char cut[PATH_MAX], msg[128];
+        const size_t want = PATH_MAX - 15;
+
+        for (i = 0; i < 4; i++) {
+            snprintf(env, sizeof(env), "%s=/nonexistent:%s/evil.json",
+                     vars[i], evil);
+            n = scan_child(envp, layers);
+            snprintf(msg, sizeof(msg), "a manifest named in %s is found",
+                     vars[i]);
+            CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_EVIL"),
+                  msg);
+            snprintf(env, sizeof(env), "%s=/nonexistent:%s/", vars[i],
+                     xdg_root);
+            n = scan_child(envp, layers);
+            snprintf(msg, sizeof(msg), "a second directory in %s is scanned",
+                     vars[i]);
+            CHECK(n >= 0 && has_layer(layers, n, "VK_LAYER_AC_TEST_XDG"),
+                  msg);
+        }
+        /* Cut at PATH_MAX, the joined path would be <tmpdir>/cut/vulkan/implic. */
+        snprintf(cut, sizeof(cut), "%s/cut/vulkan/implic", tmpdir);
+        CHECK(mkdir_p(cut) == 0 &&
+              write_manifest(cut, "cut.json", "VK_LAYER_AC_TEST_CUT") == 0,
+              "cut-path fixture");
+        for (i = 0; i < 4; i++) {
+            size_t start = strlen(vars[i]) + 1;
+
+            snprintf(env, sizeof(env), "%s=%s/cut", vars[i], tmpdir);
+            off = strlen(env);
+            if ((want - (off - start)) % 2)
+                env[off++] = '/';
+            while (off - start < want) {
+                env[off++] = '/';
+                env[off++] = '.';
+            }
+            env[off] = '\0';
+            n = scan_child(envp, layers);
+            snprintf(msg, sizeof(msg), "a path from %s that gets too long is "
+                     "skipped, not cut short", vars[i]);
+            CHECK(n >= 0 && !has_layer(layers, n, "VK_LAYER_AC_TEST_CUT"),
+                  msg);
+        }
     }
 
     /* --- Partial scans in the periodic check. --- */

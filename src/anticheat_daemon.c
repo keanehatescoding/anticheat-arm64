@@ -4147,18 +4147,19 @@ static int ac_open_component(int dir, const char *name, int flags, char *link)
     return -1;
 }
 
-/* Opens the relative `path` from the target's working directory, inside the
- * target's root, one component at a time. openat2() can't do this: it takes
+/* Opens the relative `path` from the directory `start`, inside the target's
+ * root, one component at a time. openat2() can't do this: it takes
  * one descriptor, as both the starting point and the root. Starting from
  * the open directory rather than its name keeps a rename from leading the
  * scan elsewhere, and a deep directory from making the path too long.
  *
  * Fails with EXDEV at a symlink in /proc: it may be a magic link, or name
  * whoever reads it ("self"), so its text is not what the target follows. */
-static int ac_target_walk(struct ac_target_fs *t, const char *path, int flags)
+static int ac_target_walk(struct ac_target_fs *t, int start, const char *path,
+                          int flags)
 {
     char *rest = strdup(path), *p = rest, link[PATH_MAX];
-    int dir = fcntl(t->cwdfd, F_DUPFD_CLOEXEC, 0);
+    int dir = fcntl(start, F_DUPFD_CLOEXEC, 0);
     int links = 0, fd = -1, err = 0;
 
     if (!rest || dir < 0) {
@@ -4260,44 +4261,34 @@ out:
     return fd;
 }
 
-/* Opens `path` the way the target itself would. A plain openat() from the
- * target's root follows an absolute symlink from the *daemon's* root, so a
- * link in a container could lead to a different file, or to a missing one
- * or a loop that the target doesn't have (#171).
+/* Opens `path`, relative to the open directory `dir`, the way the target
+ * itself would. A plain openat() follows an absolute symlink from the
+ * *daemon's* root, so a link in a container could lead to a different file,
+ * or to a missing one or a loop that the target doesn't have (#171).
  *
  * EXDEV means the path could not be followed from here, which says nothing
- * about the target: a /proc magic link. */
-static int ac_target_open(struct ac_target_fs *t, const char *path, int flags)
+ * about the target: a /proc magic link. E2BIG means that the scan has used
+ * up AC_TARGET_WALK_MAX_STEPS. */
+static int ac_target_openat(struct ac_target_fs *t, int dir, const char *path,
+                            int flags)
 {
     int fd;
 
-    if (path[0] == '/')
-        return ac_openat2(t->rootfd, path, flags, RESOLVE_IN_ROOT);
-    /* A path that stays below the working directory needs no root. One
-     * that leaves it (EXDEV), by ".." or an absolute symlink, does. */
-    fd = ac_openat2(t->cwdfd, path, flags, RESOLVE_BENEATH);
+    /* A path that stays below `dir` needs no root. One that leaves it
+     * (EXDEV), by ".." or an absolute symlink, does. */
+    fd = ac_openat2(dir, path, flags, RESOLVE_BENEATH);
     if (fd >= 0 || errno != EXDEV)
         return fd;
-    return ac_target_walk(t, path, flags);
+    return ac_target_walk(t, dir, path, flags);
 }
 
-/* The same, for the entry `name` of the search directory `dir`, already
- * open as `dirfd`. */
-static int ac_target_open_entry(struct ac_target_fs *t, int dirfd,
-                                const char *dir, const char *name, int flags)
+/* The same for a search path entry: absolute, or relative to the target's
+ * working directory. */
+static int ac_target_open(struct ac_target_fs *t, const char *path, int flags)
 {
-    char full[PATH_MAX];
-    int fd, len;
-
-    fd = ac_openat2(dirfd, name, flags, RESOLVE_BENEATH);
-    if (fd >= 0 || errno != EXDEV)
-        return fd;
-    len = snprintf(full, sizeof(full), "%s/%s", dir, name);
-    if (len < 0 || (size_t)len >= sizeof(full)) {
-        errno = ENAMETOOLONG;   /* for the loader too: it joins them */
-        return -1;
-    }
-    return ac_target_open(t, full, flags);
+    if (path[0] == '/')
+        return ac_openat2(t->rootfd, path, flags, RESOLVE_IN_ROOT);
+    return ac_target_openat(t, t->cwdfd, path, flags);
 }
 
 /* 1 if a failed ac_target_open() means the loader can't open the path
@@ -4313,15 +4304,22 @@ static int ac_open_error_is_targets(int err)
            err == ENAMETOOLONG || err == ENXIO || err == ENODEV;
 }
 
+/* Records what a failed ac_target_open() means for the scan. */
+static void ac_implicit_scan_open_failed(struct ac_implicit_scan *s, int err,
+                                         const char *why)
+{
+    if (err == E2BIG)
+        ac_implicit_scan_stop(s, "too many path components to follow");
+    else if (!ac_open_error_is_targets(err))
+        ac_implicit_scan_incomplete(s, why);
+}
+
 /* Parses one implicit-layer manifest and appends it to the scan when it
  * has both "name" and "library_path"; one missing either is skipped, not
- * guessed at. The file is entry `name` of the directory `dir`, open as
- * `dirfd`, or `dir` itself when `name` is NULL: a manifest file named
- * directly by VK_IMPLICIT_LAYER_PATH / VK_ADD_IMPLICIT_LAYER_PATH
- * (Vulkan-Loader v1.4.326 accepts file entries there). */
+ * guessed at. The file is the entry `path` of the open directory `dirfd`,
+ * or, when that is -1, one named directly in a search path. */
 static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
-                                        int dirfd, const char *dir,
-                                        const char *name,
+                                        int dirfd, const char *path,
                                         struct ac_implicit_scan *s)
 {
     const int flags = O_RDONLY | O_NONBLOCK;
@@ -4337,11 +4335,10 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
         return;
     }
     s->manifests++;
-    fd = name ? ac_target_open_entry(t, dirfd, dir, name, flags)
-              : ac_target_open(t, dir, flags);
+    fd = dirfd >= 0 ? ac_target_openat(t, dirfd, path, flags)
+                    : ac_target_open(t, path, flags);
     if (fd < 0) {
-        if (!ac_open_error_is_targets(errno))
-            ac_implicit_scan_incomplete(s, "a manifest could not be opened");
+        ac_implicit_scan_open_failed(s, errno, "a manifest could not be opened");
         return;
     }
     if (fstat(fd, &st) != 0) {
@@ -4432,15 +4429,14 @@ static void ac_scan_implicit_layer_dir(struct ac_target_fs *t,
 
         fd = ac_target_open(t, dir, O_PATH);
         if (fd < 0) {
-            if (!ac_open_error_is_targets(errno))
-                ac_implicit_scan_incomplete(s, "a manifest could not be "
-                                               "opened");
+            ac_implicit_scan_open_failed(s, errno, "a manifest could not be "
+                                                   "opened");
             return;
         }
         is_file = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
         close(fd);
         if (is_file) {
-            ac_scan_implicit_layer_file(t, -1, dir, NULL, s);
+            ac_scan_implicit_layer_file(t, -1, dir, s);
             return;
         }
     }
@@ -4448,8 +4444,8 @@ static void ac_scan_implicit_layer_dir(struct ac_target_fs *t,
     fd = ac_target_open(t, dir, O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         /* Optional directories are allowed to be missing. */
-        if (!ac_open_error_is_targets(errno))
-            ac_implicit_scan_incomplete(s, "a layer directory could not be read");
+        ac_implicit_scan_open_failed(s, errno,
+                                     "a layer directory could not be read");
         return;
     }
     d = fdopendir(fd);
@@ -4483,7 +4479,7 @@ static void ac_scan_implicit_layer_dir(struct ac_target_fs *t,
          * Following symlinks keeps detection parity with the loader; the
          * FIFO/special-file risk holds through a symlink too and is still
          * closed by the S_ISREG gate below. */
-        ac_scan_implicit_layer_file(t, fd, dir, de->d_name, s);
+        ac_scan_implicit_layer_file(t, fd, de->d_name, s);
     }
     if (!s->stop && errno != 0)
         ac_implicit_scan_incomplete(s, "a layer directory could not be read");
@@ -4590,7 +4586,9 @@ static int ac_add_implicit_scan_dir(char dirs[][PATH_MAX],
 {
     unsigned int i;
 
-    if (!dir || !dir[0])
+    /* Too long to open, for the loader too. Cut short, it would name some
+     * other directory. */
+    if (!dir || !dir[0] || strlen(dir) >= PATH_MAX)
         return 0;
     for (i = 0; i < *ndirs; i++)
         if (strcmp(dirs[i], dir) == 0)
@@ -4604,31 +4602,39 @@ static int ac_add_implicit_scan_dir(char dirs[][PATH_MAX],
 
 /* Splits a colon-separated path list (XDG_CONFIG_DIRS, XDG_DATA_DIRS, ...)
  * into individual entries, appending the supplied suffix
- * (e.g. "/vulkan/implicit_layer.d") to each. An empty list yields nothing
- * (caller applies its own default). */
+ * (e.g. "/vulkan/implicit_layer.d") to each, except one that names a .json
+ * file: the loader takes that as a manifest in any of its search paths. An
+ * empty list yields nothing (caller applies its own default). */
 static int ac_split_path_list(const char *list, const char *suffix,
                               char dirs[][PATH_MAX], unsigned int *ndirs)
 {
     const char *p = list;
-    char entry[PATH_MAX];
 
-    if (!list || !list[0])
+    if (!list)
         return 0;
     while (*p) {
         size_t len = strcspn(p, ":");
-        if (len > 0 && len < PATH_MAX) {
-            snprintf(entry, sizeof(entry), "%.*s", (int)len, p);
+        const char *add = suffix;
+        char full[PATH_MAX];
+
+        if (len >= 5 && strncmp(p + len - 5, ".json", 5) == 0)
+            add = "";
+        /* The loader joins them with one slash, and can't open a result
+         * that is too long. Checked before the trimming below, which could
+         * make it fit. */
+        if (len > 0 &&
+            len + strlen(add) - (*add && p[len - 1] == '/') < PATH_MAX) {
+            size_t keep = len;
+
             /* trim trailing slashes for a clean suffix join, but keep the
              * root slash: "/" is a real directory, not an empty entry. */
-            while (entry[0] && entry[strlen(entry) - 1] == '/' &&
-                   strcmp(entry, "/") != 0)
-                entry[strlen(entry) - 1] = '\0';
-            if (entry[0]) {
-                char full[PATH_MAX];
-                snprintf(full, sizeof(full), "%s%s", entry, suffix ? suffix : "");
-                if (ac_add_implicit_scan_dir(dirs, ndirs, full) < 0)
-                    return -1;
-            }
+            while (keep > 1 && p[keep - 1] == '/')
+                keep--;
+            if (*add && keep == 1 && *p == '/')
+                keep = 0;
+            snprintf(full, sizeof(full), "%.*s%s", (int)keep, p, add);
+            if (ac_add_implicit_scan_dir(dirs, ndirs, full) < 0)
+                return -1;
         }
         p += len;
         if (*p == ':')
@@ -4730,15 +4736,14 @@ static int ac_scan_active_implicit_layers(int pid,
         else if (!have_home)
             home[0] = '\0';
 
+        /* The loader splits the two homes at ":" as well. */
         if ((have_xch && xdg_config_home[0]) || home[0]) {
             if (have_xch && xdg_config_home[0])
                 snprintf(cfg, sizeof(cfg), "%s", xdg_config_home);
             else
                 snprintf(cfg, sizeof(cfg), "%s/.config", home);
-            size_t cl = strlen(cfg);
-            if (cl + strlen("/vulkan/implicit_layer.d") < sizeof(cfg))
-                snprintf(cfg + cl, sizeof(cfg) - cl, "/vulkan/implicit_layer.d");
-            if (ac_add_implicit_scan_dir(dirs, &ndirs, cfg) < 0)
+            if (ac_split_path_list(cfg, "/vulkan/implicit_layer.d",
+                                   dirs, &ndirs) < 0)
                 return -1;
         }
 
@@ -4747,10 +4752,8 @@ static int ac_scan_active_implicit_layers(int pid,
                 snprintf(cfg, sizeof(cfg), "%s", xdg_data_home);
             else
                 snprintf(cfg, sizeof(cfg), "%s/.local/share", home);
-            size_t cl = strlen(cfg);
-            if (cl + strlen("/vulkan/implicit_layer.d") < sizeof(cfg))
-                snprintf(cfg + cl, sizeof(cfg) - cl, "/vulkan/implicit_layer.d");
-            if (ac_add_implicit_scan_dir(dirs, &ndirs, cfg) < 0)
+            if (ac_split_path_list(cfg, "/vulkan/implicit_layer.d",
+                                   dirs, &ndirs) < 0)
                 return -1;
         }
 
