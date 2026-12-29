@@ -3491,9 +3491,13 @@ static struct ac_preload_warned g_environ_trunc_warned[AC_MAX_PROTS];
 
 /* Oversized /proc/<pid>/environ affects both the LD_PRELOAD and the Vulkan
  * checks, and each must warn once per pid generation independently: a single
- * shared "warned" bit would let whichever check runs first suppress the other. */
-#define AC_ENVIRON_TRUNC_LD_PRELOAD 0x1u
-#define AC_ENVIRON_TRUNC_VK_LAYER   0x2u
+ * shared "warned" bit would let whichever check runs first suppress the other.
+ * The implicit Vulkan-layer scan also shares this mechanism: it can be
+ * inconclusive for environ-read failures/truncation and for unreadable
+ * manifest directories. */
+#define AC_ENVIRON_TRUNC_LD_PRELOAD     0x1u
+#define AC_ENVIRON_TRUNC_VK_LAYER       0x2u
+#define AC_ENVIRON_TRUNC_IMPLICIT_LAYER 0x4u
 
 static void environ_trunc_warned_forget_stale(const struct ac_prot_list *pl)
 {
@@ -4655,6 +4659,7 @@ static void check_implicit_layers_periodic(void)
                "clamping (module/daemon mismatch?)",
                reported, AC_MAX_PROTS);
     implicit_layer_baseline_forget_stale(&pl);
+    environ_trunc_warned_forget_stale(&pl);
     for (i = 0; i < pl.count; i++) {
         struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
         unsigned long long st0 = 0;
@@ -4669,8 +4674,20 @@ static void check_implicit_layers_periodic(void)
             continue;   /* gone before the scan; retry next period */
         n = ac_scan_active_implicit_layers(pl.items[i].pid, layers,
                                            AC_MAX_IMPLICIT_LAYERS);
-        if (n < 0)
+        if (n < 0) {
+            if (!environ_trunc_already_warned(pl.items[i].pid, st0,
+                                              AC_ENVIRON_TRUNC_IMPLICIT_LAYER) &&
+                proc_same_generation(pl.items[i].pid, st0)) {
+                logmsg(LOG_WARNING,
+                       "pid %d (%.*s): implicit Vulkan-layer check inconclusive "
+                       "(environ unreadable/oversized or manifest dir unreadable); "
+                       "scan skipped",
+                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm);
+                environ_trunc_mark_warned(pl.items[i].pid, st0,
+                                          AC_ENVIRON_TRUNC_IMPLICIT_LAYER);
+            }
             continue;
+        }
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-scan: discard, retry next period */
         for (j = 0; j < (unsigned int)n; j++) {
