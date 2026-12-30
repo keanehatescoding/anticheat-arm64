@@ -95,28 +95,35 @@ static void reap(pid_t pid)
     waitpid(pid, NULL, 0);
 }
 
-/* The CLOEXEC pipe closes before the kernel has set up the new image's
- * environment, and until then /proc/<pid>/environ reads as empty. Wait (up
- * to 5 s) for the first byte. */
-static int wait_for_environ(pid_t pid)
+/* The CLOEXEC pipe closes before the kernel has switched to the new image:
+ * /proc/<pid>/environ may still show our own environment, and then reads as
+ * empty until the new one is set up. Wait (up to 5 s) for `first`, the
+ * child's first variable. */
+static int wait_for_environ(pid_t pid, const char *first)
 {
-    char path[64], c;
-    int tries;
+    size_t len = strlen(first) + 1;     /* with its NUL */
+    char path[64], *buf = malloc(len);
+    int tries, ok = 0;
 
+    if (!buf)
+        return -1;
     snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
-    for (tries = 0; tries < 5000; tries++) {
+    for (tries = 0; !ok && tries < 5000; tries++) {
         int fd = open(path, O_RDONLY | O_CLOEXEC);
-        ssize_t n = -1;
+        size_t got = 0;
+        ssize_t n;
 
         if (fd >= 0) {
-            n = read(fd, &c, 1);
+            while (got < len && (n = read(fd, buf + got, len - got)) > 0)
+                got += (size_t)n;
             close(fd);
         }
-        if (n == 1)
-            return 0;
-        usleep(1000);
+        ok = got == len && memcmp(buf, first, len) == 0;
+        if (!ok)
+            usleep(1000);
     }
-    return -1;
+    free(buf);
+    return ok ? 0 : -1;
 }
 
 /* Fork+exec /bin/sleep with exactly `envp`. Returns the child pid once it
@@ -155,7 +162,7 @@ static pid_t spawn_with_env(char *const envp[])
         return -1;
     }
     close(pfd[0]);
-    if (wait_for_environ(pid) != 0) {
+    if (wait_for_environ(pid, envp[0]) != 0) {
         reap(pid);
         return -1;
     }
