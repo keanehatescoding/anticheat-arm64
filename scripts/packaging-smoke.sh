@@ -104,6 +104,8 @@ fedora_remove_pkgs() {
 arch_setup() {
     # The container image leaves out docs, which would hide missing ones.
     sed -i '/^NoExtract/d' /etc/pacman.conf
+    # pacman's own download sandbox can't be set up inside Docker's.
+    sed -i 's/^\[options\]$/&\nDisableSandbox/' /etc/pacman.conf
     pacman -Syu --noconfirm --needed git dkms namcap python curl openssl >/dev/null
     useradd -m builder
 }
