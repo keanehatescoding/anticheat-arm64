@@ -30,6 +30,7 @@ test/daemon_reporting_test
 test/integrity_scan_test
 test/implicit_layer_baseline_test
 test/implicit_layer_scan_test
+test/vklayer_privsep_test
 test/environ_read_test
 test/compat_ioctl_layout_test
 

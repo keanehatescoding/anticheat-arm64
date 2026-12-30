@@ -57,6 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <errno.h>
 #include <limits.h>
@@ -73,6 +74,7 @@
 #include <pwd.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -85,6 +87,7 @@
 #include <linux/magic.h>
 #include <linux/openat2.h>
 
+#include "ac_worker.h"
 #include "anticheat.h"
 #include "sha256.h"
 
@@ -4029,6 +4032,268 @@ static int json_extract_disable_env(const char *json, size_t json_len,
     return 1;
 }
 
+/* Parses one manifest of `len` bytes into *layer. Returns 1 when it has both
+ * "name" and "library_path"; one missing either is skipped, not guessed at,
+ * and leaves *layer all zero. This is the only code that interprets manifest
+ * content, whichever process it runs in. */
+static int ac_parse_layer_manifest(const char *json, size_t len,
+                                   struct ac_implicit_layer *layer)
+{
+    memset(layer, 0, sizeof(*layer));
+    if (!json_extract_string(json, len, "name", layer->name,
+                             sizeof(layer->name)) ||
+        !json_extract_string(json, len, "library_path", layer->library_path,
+                             sizeof(layer->library_path))) {
+        memset(layer, 0, sizeof(*layer));
+        return 0;
+    }
+    (void)json_extract_disable_env(json, len, layer->disable_env,
+                                   sizeof(layer->disable_env));
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Manifest parser process (#180)                                      */
+/*                                                                      */
+/* The target chooses what is in a manifest, so ac_parse_layer_manifest()*/
+/* runs in a short-lived process that has given up everything the daemon */
+/* holds (see ac_worker.h), and only fixed-size strings come back. The  */
+/* daemon still finds and reads the files itself.                       */
+/*                                                                      */
+/* One worker handles one batch: the daemon sends a manifest, waits for */
+/* its reply, sends the next, and closes the socket after the last.     */
+/* ------------------------------------------------------------------ */
+#define AC_VKLAYER_WORKER_CMD "__ac_vklayer_worker"
+#define AC_VKLAYER_WIRE_MAGIC 0x41435631U       /* "ACV1" */
+#define AC_VKLAYER_BATCH_MAX 64
+/* For a whole batch, below the worker's own AC_WORKER_TIMEOUT_SEC limit. The
+ * monitor loop waits this long at most, as a failure ends the scan. */
+#define AC_VKLAYER_DEADLINE_MS 900
+
+struct ac_vklayer_request {
+    uint32_t magic;
+    uint32_t index;                     /* place in the batch */
+    uint32_t len;                       /* bytes of json[] sent */
+    char json[AC_MANIFEST_MAX_BYTES];
+};
+#define AC_VKLAYER_REQUEST_HDR offsetof(struct ac_vklayer_request, json)
+
+struct ac_vklayer_reply {
+    uint32_t magic;
+    uint32_t index;
+    uint32_t status;                    /* 1: `layer` is filled in */
+    struct ac_implicit_layer layer;
+};
+
+/* A manifest read, not yet parsed. */
+struct ac_manifest_buf {
+    char *json;
+    size_t len;
+};
+
+/* Everything the worker needs once it has its input. Nothing in it
+ * allocates memory. */
+static const int ac_vklayer_worker_syscalls[] = {
+    SYS_recvfrom, SYS_write, SYS_exit_group,
+};
+
+static int ac_vklayer_seccomp_install(void)
+{
+    return ac_worker_seccomp_install(ac_vklayer_worker_syscalls,
+                                     sizeof(ac_vklayer_worker_syscalls) /
+                                     sizeof(ac_vklayer_worker_syscalls[0]));
+}
+
+/* The hidden subcommand: "anticheat __ac_vklayer_worker 3". */
+static _Noreturn void ac_vklayer_worker_main(const char *fd_arg)
+{
+    static struct ac_vklayer_request req;
+    static struct ac_vklayer_reply rep;
+    uint32_t index;
+
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 ||
+        strcmp(fd_arg, "3") != 0 || !ac_worker_fd_valid(3) ||
+        ac_vklayer_seccomp_install() != 0)
+        _exit(126);
+    for (index = 0; ; index++) {
+        ssize_t n = recv(3, &req, sizeof(req), 0);
+
+        if (n == 0)
+            _exit(0);       /* the daemon has no more */
+        if (n < (ssize_t)AC_VKLAYER_REQUEST_HDR ||
+            req.magic != AC_VKLAYER_WIRE_MAGIC || req.index != index ||
+            req.len != (size_t)n - AC_VKLAYER_REQUEST_HDR)
+            _exit(125);
+        memset(&rep, 0, sizeof(rep));
+        rep.magic = AC_VKLAYER_WIRE_MAGIC;
+        rep.index = index;
+        rep.status = (uint32_t)ac_parse_layer_manifest(req.json, req.len,
+                                                       &rep.layer);
+        if (write(3, &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+            _exit(125);
+    }
+}
+
+/* `s` ends inside its buffer, and nothing follows its end. */
+static int ac_wire_str_valid(const char *s, size_t size)
+{
+    size_t i = strnlen(s, size);
+
+    if (i == size)
+        return 0;
+    for (; i < size; i++)
+        if (s[i] != '\0')
+            return 0;
+    return 1;
+}
+
+/* The worker may have been taken over by the manifest it parsed, so its
+ * reply is checked like any other input. What the strings say can't be: a
+ * manifest could name any layer anyway. */
+static int ac_vklayer_reply_valid(const struct ac_vklayer_reply *rep,
+                                  uint32_t index)
+{
+    if (rep->magic != AC_VKLAYER_WIRE_MAGIC || rep->index != index ||
+        rep->status > 1 ||
+        !ac_wire_str_valid(rep->layer.name, sizeof(rep->layer.name)) ||
+        !ac_wire_str_valid(rep->layer.library_path,
+                           sizeof(rep->layer.library_path)) ||
+        !ac_wire_str_valid(rep->layer.disable_env,
+                           sizeof(rep->layer.disable_env)))
+        return 0;
+    return rep->status == 1 || (!rep->layer.name[0] &&
+                                !rep->layer.library_path[0] &&
+                                !rep->layer.disable_env[0]);
+}
+
+/* Has the worker at the other end of `sock` parse m[0..n), filling out[i]
+ * and found[i] for each. Returns how many got a valid reply, always the
+ * first ones. */
+static unsigned int ac_vklayer_exchange(int sock,
+                                        const struct ac_manifest_buf *m,
+                                        unsigned int n,
+                                        struct ac_implicit_layer *out,
+                                        unsigned char *found)
+{
+    static struct ac_vklayer_request req;
+    struct ac_vklayer_reply rep;
+    struct timespec start;
+    unsigned int i;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        return 0;
+    for (i = 0; i < n; i++) {
+        if (m[i].len > sizeof(req.json))
+            break;
+        req.magic = AC_VKLAYER_WIRE_MAGIC;
+        req.index = i;
+        req.len = (uint32_t)m[i].len;
+        memcpy(req.json, m[i].json, m[i].len);
+        if (ac_worker_send(sock, &req, AC_VKLAYER_REQUEST_HDR + m[i].len,
+                           &start, AC_VKLAYER_DEADLINE_MS) != 0 ||
+            ac_worker_recv(sock, &rep, sizeof(rep), &start,
+                           AC_VKLAYER_DEADLINE_MS) != 0 ||
+            !ac_vklayer_reply_valid(&rep, i))
+            break;
+        out[i] = rep.layer;
+        found[i] = (unsigned char)rep.status;
+    }
+    return i;
+}
+
+/* The same, with a new worker. */
+static unsigned int ac_vklayer_worker_parse(const struct ac_manifest_buf *m,
+                                            unsigned int n,
+                                            struct ac_implicit_layer *out,
+                                            unsigned char *found)
+{
+    unsigned int done;
+    int sock;
+    pid_t pid;
+
+    if (ac_worker_spawn(AC_VKLAYER_WORKER_CMD, &sock, &pid) != 0)
+        return 0;
+    done = ac_vklayer_exchange(sock, m, n, out, found);
+    close(sock);
+    ac_worker_reap(pid);
+    return done;
+}
+
+/* Where manifests are parsed, from AC_PRIVSEP. */
+enum ac_privsep_mode {
+    AC_PRIVSEP_UNSET = 0,
+    AC_PRIVSEP_WORKER,          /* auto, and the first worker worked */
+    AC_PRIVSEP_REQUIRED,        /* "required": in a worker or not at all */
+    AC_PRIVSEP_FALLBACK,        /* auto, but workers can't run here */
+    AC_PRIVSEP_OFF,             /* "off" */
+};
+static enum ac_privsep_mode g_privsep_mode;
+
+/* Does a worker really start and answer here? A few attempts, as the answer
+ * holds for as long as this process runs. */
+static int ac_vklayer_worker_probe(void)
+{
+    static char json[] = "{\"name\":\"probe\",\"library_path\":\"/probe\"}";
+    const struct ac_manifest_buf m = { json, sizeof(json) - 1 };
+    struct ac_implicit_layer layer;
+    unsigned char found = 0;
+    int tries;
+
+    for (tries = 0; tries < 3; tries++)
+        if (ac_vklayer_worker_parse(&m, 1, &layer, &found) == 1)
+            return found && strcmp(layer.name, "probe") == 0 &&
+                   strcmp(layer.library_path, "/probe") == 0;
+    return 0;
+}
+
+/* The mode, decided on first use. It never changes after that: if a worker
+ * that fails later made the daemon parse in its own process, a manifest that
+ * crashes the parser would get itself parsed as root. */
+static enum ac_privsep_mode ac_privsep_mode(void)
+{
+    const char *e = getenv("AC_PRIVSEP");
+
+    if (g_privsep_mode != AC_PRIVSEP_UNSET)
+        return g_privsep_mode;
+    if (e && strcmp(e, "off") == 0) {
+        g_privsep_mode = AC_PRIVSEP_OFF;
+        return g_privsep_mode;
+    }
+    if (e && strcmp(e, "required") == 0) {
+        g_privsep_mode = AC_PRIVSEP_REQUIRED;
+        if (!ac_vklayer_worker_probe())
+            logmsg(LOG_WARNING,
+                   "the restricted manifest parser process does not work "
+                   "here, and AC_PRIVSEP=required forbids parsing without "
+                   "it: implicit Vulkan-layer checks will be inconclusive");
+        return g_privsep_mode;
+    }
+    if (e && *e && strcmp(e, "auto") != 0)
+        logmsg(LOG_WARNING, "AC_PRIVSEP is not auto, required or off; "
+                            "using auto");
+    if (ac_vklayer_worker_probe()) {
+        g_privsep_mode = AC_PRIVSEP_WORKER;
+    } else {
+        g_privsep_mode = AC_PRIVSEP_FALLBACK;
+        logmsg(LOG_WARNING,
+               "the restricted manifest parser process does not work here: "
+               "Vulkan layer manifests will be parsed with this process's "
+               "own privileges (AC_PRIVSEP=required forbids that)");
+    }
+    return g_privsep_mode;
+}
+
+static const char *ac_privsep_mode_str(void)
+{
+    switch (ac_privsep_mode()) {
+    case AC_PRIVSEP_WORKER:   return "restricted process";
+    case AC_PRIVSEP_REQUIRED: return "restricted process, required";
+    case AC_PRIVSEP_FALLBACK: return "this process, as a restricted one "
+                                     "does not work here";
+    default:                  return "this process, AC_PRIVSEP=off";
+    }
+}
+
 /* Resolves the target process's real uid (from /proc/<pid>/status,
  * "Uid:" line, first field) and that user's home directory, so the
  * per-user implicit-layer manifest paths can be checked correctly --
@@ -4090,6 +4355,8 @@ struct ac_implicit_scan {
     unsigned int manifests;             /* manifest files opened */
     int incomplete;                     /* something could not be checked */
     int stop;                           /* a limit was reached */
+    struct ac_manifest_buf pending[AC_VKLAYER_BATCH_MAX];
+    unsigned int npending;              /* read, but not parsed yet */
 };
 
 /* Record that part of the scan could not be done. The first reason is the
@@ -4107,6 +4374,51 @@ static void ac_implicit_scan_stop(struct ac_implicit_scan *s, const char *why)
 {
     ac_implicit_scan_incomplete(s, why);
     s->stop = 1;
+}
+
+/* A full layer table: see ac_scan_implicit_layer_file(). */
+static void ac_implicit_scan_stop_full(struct ac_implicit_scan *s)
+{
+    ac_implicit_scan_stop(s, "more implicit-layer manifests than the scan "
+                             "can hold");
+}
+
+/* Parses the manifests queued so far and appends the layers they describe,
+ * in the order they were read. Every scan ends with this. */
+static void ac_implicit_scan_flush(struct ac_implicit_scan *s)
+{
+    struct ac_implicit_layer parsed[AC_VKLAYER_BATCH_MAX];
+    unsigned char found[AC_VKLAYER_BATCH_MAX] = { 0 };
+    enum ac_privsep_mode mode;
+    unsigned int i, done;
+
+    if (s->npending == 0)
+        return;
+    mode = ac_privsep_mode();
+    if (mode == AC_PRIVSEP_WORKER || mode == AC_PRIVSEP_REQUIRED) {
+        done = ac_vklayer_worker_parse(s->pending, s->npending, parsed, found);
+    } else {
+        for (done = 0; done < s->npending; done++)
+            found[done] = (unsigned char)
+                ac_parse_layer_manifest(s->pending[done].json,
+                                        s->pending[done].len, &parsed[done]);
+    }
+    for (i = 0; i < s->npending; i++)
+        free(s->pending[i].json);
+    for (i = 0; i < done; i++) {
+        if (!found[i])
+            continue;
+        if (s->count >= AC_MAX_IMPLICIT_LAYERS) {
+            ac_implicit_scan_stop_full(s);
+            break;
+        }
+        s->layers[s->count++] = parsed[i];
+    }
+    /* Giving up here keeps a target whose manifests make every worker hang
+     * from holding up the daemon once per batch. */
+    if (done < s->npending)
+        ac_implicit_scan_stop(s, "the manifest parser process failed");
+    s->npending = 0;
 }
 
 /* The target's filesystem view: its root and working directory. */
@@ -4372,10 +4684,10 @@ static void ac_implicit_scan_open_failed(struct ac_implicit_scan *s, int err,
         ac_implicit_scan_incomplete(s, why);
 }
 
-/* Parses one implicit-layer manifest and appends it to the scan when it
- * has both "name" and "library_path"; one missing either is skipped, not
- * guessed at. The file is the entry `path` of the open directory `dirfd`,
- * or, when that is -1, one named directly in a search path. */
+/* Reads one implicit-layer manifest and queues it to be parsed: its layer is
+ * in the scan after the next ac_implicit_scan_flush(). The file is the entry
+ * `path` of the open directory `dirfd`, or, when that is -1, one named
+ * directly in a search path. */
 static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
                                         int dirfd, const char *path,
                                         struct ac_implicit_scan *s)
@@ -4384,10 +4696,9 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
     char self[64];
     struct stat st;
     struct statfs sfs;
-    char *buf;
+    char *buf, *fit;
     size_t n = 0;
     ssize_t r;
-    struct ac_implicit_layer *layer;
 
     if (s->manifests >= AC_IMPLICIT_SCAN_MAX_MANIFESTS) {
         ac_implicit_scan_stop(s, "too many manifest files to check");
@@ -4419,8 +4730,7 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
      * opened, as its filesystem can make that slow. */
     if (s->count >= AC_MAX_IMPLICIT_LAYERS) {
         close(pathfd);
-        ac_implicit_scan_stop(s, "more implicit-layer manifests than "
-                                 "the scan can hold");
+        ac_implicit_scan_stop_full(s);
         return;
     }
     /* These count as regular files, but reading one can block for good and
@@ -4451,8 +4761,8 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
         ac_implicit_scan_incomplete(s, "out of memory");
         return;
     }
-    /* Fill the buffer: a read that uses its last byte, kept for the NUL,
-     * shows that the file is too large. */
+    /* Fill the buffer: a read that uses its last byte, which no
+     * accepted manifest does, shows that the file is too large. */
     do {
         r = read(fd, buf + n, AC_MANIFEST_MAX_BYTES - n);
         if (r > 0)
@@ -4472,18 +4782,11 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
         free(buf);
         return;
     }
-    buf[n] = '\0';
-
-    layer = &s->layers[s->count];
-    memset(layer, 0, sizeof(*layer));
-    if (json_extract_string(buf, n, "name", layer->name, sizeof(layer->name)) &&
-        json_extract_string(buf, n, "library_path", layer->library_path,
-                             sizeof(layer->library_path))) {
-        json_extract_disable_env(buf, (size_t)n, layer->disable_env,
-                                  sizeof(layer->disable_env));
-        s->count++;
-    }
-    free(buf);
+    fit = realloc(buf, n);      /* most are far smaller than the limit */
+    s->pending[s->npending].json = fit ? fit : buf;
+    s->pending[s->npending].len = n;
+    if (++s->npending == AC_VKLAYER_BATCH_MAX)
+        ac_implicit_scan_flush(s);
 }
 
 /* Scans one search-path entry of the target for *.json manifests. An entry
@@ -4931,6 +5234,7 @@ static int ac_scan_active_implicit_layers(int pid,
         }
         ac_scan_implicit_layer_dir(&t, dirs[j], &scan);
     }
+    ac_implicit_scan_flush(&scan);
     if (t.rootfd >= 0)
         close(t.rootfd);
     if (t.cwdfd >= 0)
@@ -4985,6 +5289,8 @@ static int check_implicit_layers(int pid)
     int n = ac_scan_active_implicit_layers(pid, layers, AC_MAX_IMPLICIT_LAYERS);
     int i, unknown = 0, inconclusive = n < 0;
 
+    printf("  Implicit Vulkan-layer manifests parsed in: %s\n",
+           ac_privsep_mode_str());
     if (inconclusive) {
         printf("  Implicit Vulkan-layer check: could not determine %sactive layers "
                "(inconclusive: %s)\n", g_implicit_scan_partial ? "all " : "",
@@ -7135,6 +7441,8 @@ static int cmd_start(int argc, char **argv)
     signal(SIGHUP, SIG_IGN);
 
     logmsg(LOG_INFO, "anticheat daemon started (foreground=%d)", foreground);
+    logmsg(LOG_INFO, "Vulkan layer manifests are parsed in: %s",
+           ac_privsep_mode_str());
     {
         struct ac_proc_id self;
 
@@ -7343,6 +7651,11 @@ static void usage(const char *prog)
 
 int main(int argc, char **argv)
 {
+    /* Before anything else: this is the manifest parser, already without
+     * privileges, and nothing below is meant for it. */
+    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0)
+        ac_vklayer_worker_main(argv[2]);
+
     /* ac_report() writes to TCP/unix report sockets from the monitor loop
      * and, via logmsg() at LOG_CRIT, from any other command path. If the
      * server/proxy resets the connection between connect() and send(),

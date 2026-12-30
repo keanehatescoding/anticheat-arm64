@@ -17,6 +17,9 @@ export LD_PRELOAD="$PWD/test/libmock_anticheat.so"
 export AC_MOCK_ROOT=1
 export AC_MOCK_STATE="/tmp/ac_mock_state_$$"
 export AC_BASELINE_DIR="/tmp/ac_baselines_$$"
+# The mock only pretends to be root, so the restricted manifest parser process
+# can't start here; test/privsep_test.sh covers it.
+export AC_PRIVSEP=off
 
 FAIL=0
 
@@ -597,6 +600,30 @@ else
     [ -n "$bg_pid" ] && kill -KILL "$bg_pid" 2>/dev/null
 fi
 rm -rf "$AC_RUNDIR"
+
+# Where manifests are parsed (#180). Without real root no restricted process
+# can start, which is what "auto" and "required" are for.
+if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
+    echo "== AC_PRIVSEP without a working parser process =="
+    vkdir=$(mktemp -d /tmp/ac_mock_vk_XXXXXX)
+    echo '{"name":"VK_LAYER_AC_MOCK","library_path":"/ac.so"}' > "$vkdir/a.json"
+    vkscan() {
+        # shellcheck disable=SC2016
+        env AC_PRIVSEP="$1" VK_IMPLICIT_LAYER_PATH="$vkdir" \
+            bash -c 'exec ./anticheat scan --pid $BASHPID --check-implicit-layers'
+    }
+    expect_out "off: parses in-process"        "VK_LAYER_AC_MOCK -> /ac.so" vkscan off
+    expect_out "auto: falls back"              "VK_LAYER_AC_MOCK -> /ac.so" vkscan auto
+    expect_out "auto: warns about it"          "own privileges" vkscan auto
+    expect_out "unknown value: means auto"     "own privileges" vkscan bogus
+    expect_out "required: is inconclusive"     "inconclusive: the manifest parser process failed" vkscan required
+    if vkscan required 2>&1 | grep -qF "VK_LAYER_AC_MOCK"; then
+        fail "required: parsed the manifest anyway"
+    else
+        pass "required: does not parse the manifest"
+    fi
+    rm -rf "$vkdir"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

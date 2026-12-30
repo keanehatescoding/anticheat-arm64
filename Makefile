@@ -102,8 +102,13 @@ all: module daemon
 module:
 	$(MAKE) -C "$(KDIR)" M="$(PWD)" LLVM=$(LLVM) $(if $(AC_MODULE_CC),CC="$(AC_MODULE_CC)") modules
 
-daemon: src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o anticheat src/anticheat_daemon.c src/sha256.c $(LDFLAGS)
+# Sources the daemon links besides anticheat_daemon.c, for it and for the
+# tests that include that file.
+DAEMON_LIB_SRCS := src/sha256.c src/ac_worker.c
+DAEMON_DEPS := src/anticheat_daemon.c $(DAEMON_LIB_SRCS) src/sha256.h src/ac_worker.h src/anticheat.h
+
+daemon: $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o anticheat src/anticheat_daemon.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 mock: test/libmock_anticheat.so
 
@@ -206,8 +211,8 @@ test/compat_ioctl_layout_test: test/compat_ioctl_layout_test.c src/anticheat.h
 baseline-test: test/baseline_test
 	./test/baseline_test
 
-test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/baseline_test.c src/sha256.c $(LDFLAGS)
+test/baseline_test: test/baseline_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/baseline_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # ac_report() HTTP status-line parsing unit test (#57): pulls
 # anticheat_daemon.c in directly and proves ac_http_status_code() decides
@@ -217,8 +222,8 @@ test/baseline_test: test/baseline_test.c src/anticheat_daemon.c src/sha256.c src
 ac-report-status-test: test/ac_report_status_test
 	./test/ac_report_status_test
 
-test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_status_test.c src/sha256.c $(LDFLAGS)
+test/ac_report_status_test: test/ac_report_status_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/ac_report_status_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # ac_report() AC_REPORT_URL parsing unit test (#67): pulls
 # anticheat_daemon.c in directly and proves ac_report_parse_url() accepts
@@ -230,8 +235,8 @@ test/ac_report_status_test: test/ac_report_status_test.c src/anticheat_daemon.c 
 ac-report-url-test: test/ac_report_url_test
 	./test/ac_report_url_test
 
-test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c src/sha256.c $(LDFLAGS)
+test/ac_report_url_test: test/ac_report_url_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/ac_report_url_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # ac_report() plaintext-key delivery guard test: remote plain-HTTP refusal,
 # exact "1" override, unix bypass, warn-once, no failure-state change, and
@@ -239,8 +244,8 @@ test/ac_report_url_test: test/ac_report_url_test.c src/anticheat_daemon.c src/sh
 ac-report-guard-test: test/ac_report_guard_test
 	./test/ac_report_guard_test
 
-test/ac_report_guard_test: test/ac_report_guard_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_guard_test.c src/sha256.c $(LDFLAGS) \
+test/ac_report_guard_test: test/ac_report_guard_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/ac_report_guard_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS) \
 		-Wl,--wrap=socket -Wl,--wrap=connect -Wl,--wrap=send -Wl,--wrap=sendto -Wl,--wrap=sendmsg
 
 # ac_report() report-path stall bounds unit test (#9): pulls
@@ -252,8 +257,8 @@ test/ac_report_guard_test: test/ac_report_guard_test.c src/anticheat_daemon.c sr
 ac-report-cooldown-test: test/ac_report_cooldown_test
 	./test/ac_report_cooldown_test
 
-test/ac_report_cooldown_test: test/ac_report_cooldown_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/ac_report_cooldown_test.c src/sha256.c $(LDFLAGS)
+test/ac_report_cooldown_test: test/ac_report_cooldown_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/ac_report_cooldown_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # daemon numeric-limits unit test (#83 + #85): pulls anticheat_daemon.c in
 # directly (no kernel/mock scan involved) and proves pid_of_comm()
@@ -277,14 +282,14 @@ test/ac_report_cooldown_test: test/ac_report_cooldown_test.c src/anticheat_daemo
 daemon-reporting-test: test/daemon_reporting_test
 	./test/daemon_reporting_test
 
-test/daemon_reporting_test: test/daemon_reporting_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/daemon_reporting_test.c src/sha256.c $(LDFLAGS)
+test/daemon_reporting_test: test/daemon_reporting_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/daemon_reporting_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 daemon-limits-test: test/daemon_limits_test
 	./test/daemon_limits_test
 
-test/daemon_limits_test: test/daemon_limits_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/daemon_limits_test.c src/sha256.c $(LDFLAGS)
+test/daemon_limits_test: test/daemon_limits_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/daemon_limits_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # syscall-entry probe scan + /sys/module cross-check unit test (#114):
 # pulls anticheat_daemon.c in directly and feeds the kprobes-list and
@@ -298,8 +303,8 @@ integrity-scan-test: test/integrity_scan_test
 environ-read-test: test/environ_read_test
 	./test/environ_read_test
 
-test/environ_read_test: test/environ_read_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/environ_read_test.c src/sha256.c $(LDFLAGS)
+test/environ_read_test: test/environ_read_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/environ_read_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # Implicit Vulkan-layer scan can't be made inconclusive or silently
 # incomplete by the target (#171): execs /bin/sleep with crafted layer
@@ -307,17 +312,25 @@ test/environ_read_test: test/environ_read_test.c src/anticheat_daemon.c src/sha2
 implicit-layer-scan-test: test/implicit_layer_scan_test
 	./test/implicit_layer_scan_test
 
-test/implicit_layer_scan_test: test/implicit_layer_scan_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/implicit_layer_scan_test.c src/sha256.c $(LDFLAGS)
+test/implicit_layer_scan_test: test/implicit_layer_scan_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/implicit_layer_scan_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
+
+# The restricted manifest parser process (#180), for real: needs root to give
+# up privileges, so it is not part of `make ci`, whose jobs run without root.
+# CI's `privsep` job runs it, through test/privsep_test.sh.
+vklayer-privsep-test: test/vklayer_privsep_test
+
+test/vklayer_privsep_test: test/vklayer_privsep_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 implicit-layer-baseline-test: test/implicit_layer_baseline_test
 	./test/implicit_layer_baseline_test
 
-test/implicit_layer_baseline_test: test/implicit_layer_baseline_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/implicit_layer_baseline_test.c src/sha256.c $(LDFLAGS)
+test/implicit_layer_baseline_test: test/implicit_layer_baseline_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/implicit_layer_baseline_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
-test/integrity_scan_test: test/integrity_scan_test.c src/anticheat_daemon.c src/sha256.c src/sha256.h src/anticheat.h
-	$(CC) $(CFLAGS) -o $@ test/integrity_scan_test.c src/sha256.c $(LDFLAGS)
+test/integrity_scan_test: test/integrity_scan_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/integrity_scan_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 # run the daemon CLI against the userspace mock (no kernel module, no root)
 test-mock: mock daemon
@@ -507,7 +520,7 @@ ci-aur-check:
 
 clean:
 	@if [ -d "$(KDIR)" ]; then $(MAKE) -C "$(KDIR)" M="$(PWD)" clean; fi
-	rm -f anticheat test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/ptracer_nominate_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/ac_report_cooldown_test test/daemon_limits_test test/daemon_reporting_test test/integrity_scan_test test/implicit_layer_baseline_test test/implicit_layer_scan_test test/environ_read_test test/compat_ioctl_layout_test
+	rm -f anticheat test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/ptracer_nominate_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/ac_report_cooldown_test test/daemon_limits_test test/daemon_reporting_test test/integrity_scan_test test/implicit_layer_baseline_test test/implicit_layer_scan_test test/vklayer_privsep_test test/environ_read_test test/compat_ioctl_layout_test
 
 install: all
 	@if [ -z "$(DESTDIR)" ] && [ "$$(id -u)" -ne 0 ]; then echo "error: 'make install' writes to /usr/local and /lib/modules -- run as root, or set DESTDIR= for a staged/packaging install"; exit 1; fi
@@ -566,4 +579,4 @@ install-deck: all
 uninstall-deck:
 	rm -rf "$(DECK_PREFIX)"
 
-.PHONY: all module daemon hooks mock test-mock priv-drop-test render-hook-test mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test ptracer-nominate-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test ac-report-cooldown-test daemon-limits-test daemon-reporting-test integrity-scan-test implicit-layer-baseline-test implicit-layer-scan-test environ-read-test compat-ioctl-layout-test ci ci-aur-check ci-actions-pin-check clean install uninstall install-deck uninstall-deck
+.PHONY: all module daemon hooks mock test-mock priv-drop-test render-hook-test mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test ptracer-nominate-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test ac-report-cooldown-test daemon-limits-test daemon-reporting-test integrity-scan-test implicit-layer-baseline-test implicit-layer-scan-test vklayer-privsep-test environ-read-test compat-ioctl-layout-test ci ci-aur-check ci-actions-pin-check clean install uninstall install-deck uninstall-deck

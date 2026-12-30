@@ -46,6 +46,27 @@ jobs:
       - name: Build with warnings-as-errors, run the full userspace gate
         run: make ci
 
+  # --- restricted manifest parser process, with real privileges (#180) ---
+  # Separate from `userspace` because it needs root, which `make ci` must not.
+  # The seccomp filter differs per architecture, so this also runs natively on
+  # arm64, the one the daemon ships for.
+  privsep:
+    name: restricted parser process (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build with warnings-as-errors
+        run: make CFLAGS="-O2 -Wall -Wextra -Werror" daemon mock vklayer-privsep-test
+      - name: Run as root
+        run: sudo ./test/privsep_test.sh
+
   # --- kernel module: compile smoke test against a pinned modern tree ---
   # The module targets kernels >= 6.12 (uses sized_strscpy, the _noprof
   # allocators, for_class_mod_mem_type, maple-tree VMA iteration).  CI

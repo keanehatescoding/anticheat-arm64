@@ -1,0 +1,1356 @@
+/*
+ * SPDX-License-Identifier: MIT OR GPL-2.0-only
+ *
+ * vklayer_privsep_test.c -- the restricted manifest parser process (#180),
+ * tested for real. Giving up privileges needs them, so this runs as root (in
+ * CI, the `privsep` job) and is not part of `make ci`.
+ *
+ * The worker is a re-exec of /proc/self/exe, so here it is this binary:
+ * main() passes the hidden subcommand on just as the daemon's does.
+ *
+ *   - a worker waiting for input has no uid, gid, capability or file
+ *     descriptor of the daemon's, and its own seccomp filter;
+ *   - another process of the same uid can't look into it;
+ *   - a syscall outside the filter kills it;
+ *   - it refuses to run with anything but its socket open;
+ *   - one that gets no input ends itself, and is reaped;
+ *   - what it returns equals what parsing in-process returns;
+ *   - a peer that misbehaves in any way is caught;
+ *   - whole scans go through it, and never fall back to in-process parsing
+ *     once it has worked.
+ *
+ * Run: make vklayer-privsep-test && sudo ./test/vklayer_privsep_test
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#define main ac_daemon_unused_main
+#include "../src/anticheat_daemon.c"
+#undef main
+
+#include <ftw.h>
+#include <grp.h>
+#include <sys/resource.h>
+
+static int failures;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s\n", msg); \
+        failures++; \
+    } else { \
+        fprintf(stderr, "PASS: %s\n", msg); \
+    } \
+} while (0)
+
+/* Read all of /proc/<pid>/status into buf.  0 ok, -1 on error. */
+static int read_proc_status(pid_t pid, char *buf, size_t bufsz)
+{
+    char path[64];
+    int fd;
+    size_t total = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    while (total < bufsz - 1) {
+        ssize_t n = read(fd, buf + total, bufsz - 1 - total);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    return total > 0 ? 0 : -1;
+}
+
+/* Value after "<field>:" in status text, as an unsigned integer in
+ * `base`.  For Uid/Gid this is the first (real) id. */
+static int status_value(const char *status, const char *field,
+                        unsigned base, unsigned long long *out)
+{
+    char needle[48];
+    const char *p;
+    char *end = NULL;
+
+    snprintf(needle, sizeof(needle), "\n%s:", field);
+    p = strstr(status, needle);
+    if (p)
+        p += strlen(needle);
+    else if (strncmp(status, field, strlen(field)) == 0 &&
+             status[strlen(field)] == ':')
+        p = status + strlen(field) + 1;
+    else
+        return -1;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    *out = strtoull(p, &end, base);
+    return end != p ? 0 : -1;
+}
+
+/* All four Uid (or Gid) fields in /proc/<pid>/status equal `want`. */
+static int status_all_ids(const char *status, const char *field,
+                          unsigned long want)
+{
+    char needle[48];
+    const char *p;
+    int i;
+
+    snprintf(needle, sizeof(needle), "\n%s:", field);
+    p = strstr(status, needle);
+    if (!p)
+        return 0;
+    p += strlen(needle);
+    for (i = 0; i < 4; i++) {
+        char *end = NULL;
+        unsigned long v;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        v = strtoul(p, &end, 10);
+        if (end == p || v != want)
+            return 0;
+        p = end;
+    }
+    return 1;
+}
+
+/* True iff /proc/<pid>/fd lists exactly one fd: `only`. */
+static int proc_fd_only(pid_t pid, int only)
+{
+    char path[64];
+    DIR *d;
+    struct dirent *de;
+    int seen = 0, ok = 1;
+
+    snprintf(path, sizeof(path), "/proc/%d/fd", (int)pid);
+    d = opendir(path);
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        char *end = NULL;
+        long fd;
+
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        fd = strtol(de->d_name, &end, 10);
+        if (!end || *end != '\0' || fd != only)
+            ok = 0;
+        else
+            seen = 1;
+    }
+    closedir(d);
+    return ok && seen;
+}
+
+static long elapsed_ms(const struct timespec *a, const struct timespec *b)
+{
+    return (b->tv_sec - a->tv_sec) * 1000L +
+           (b->tv_nsec - a->tv_nsec) / 1000000L;
+}
+
+/* Bounded reap: 0 = reaped (*status_out set), -1 = timeout. */
+static int reap_bounded(pid_t pid, int timeout_ms, int *status_out,
+                        long *elapsed_out)
+{
+    struct timespec t0, now;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        pid_t r = waitpid(pid, status_out, WNOHANG);
+
+        if (r == pid) {
+            struct timespec t1;
+
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            if (elapsed_out)
+                *elapsed_out = elapsed_ms(&t0, &t1);
+            return 0;
+        }
+        if (r < 0 && errno != EINTR)
+            return -1;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (elapsed_ms(&t0, &now) >= timeout_ms)
+            return -1;
+        {
+            struct timespec req = { 0, 5000000L };
+
+            nanosleep(&req, NULL);
+        }
+    }
+}
+
+/* A real worker that has been sent nothing, so it waits in recv(). */
+static pid_t spawn_blocked_worker(int *parent_sock)
+{
+    pid_t pid;
+
+    return ac_worker_spawn(AC_VKLAYER_WORKER_CMD, parent_sock, &pid) == 0 ?
+           pid : -1;
+}
+
+/* One manifest over an existing socket: 1 a layer, 0 none, -1 no valid
+ * reply. */
+static int exchange_one(int sock, const char *json,
+                        struct ac_implicit_layer *layer)
+{
+    const struct ac_manifest_buf m = { (char *)json, strlen(json) };
+    unsigned char found = 0;
+
+    if (ac_vklayer_exchange(sock, &m, 1, layer, &found) != 1)
+        return -1;
+    return found;
+}
+
+/* The blocked worker must show the full sandbox posture in
+ * /proc/<pid>/status, readable by this (root) parent, then complete
+ * one real round trip on the same socket. */
+static void test_blocked_worker_status(void)
+{
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
+        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}";
+    char status[8192];
+    char self_status[8192];
+    unsigned long long v = 1, baseline_filters = 0;
+    int have_baseline = 0;
+    int sock = -1, seccomp_on = 0, tries, status_rc = 0;
+    pid_t pid;
+    struct ac_implicit_layer layer;
+    int wstatus = 0;
+
+    /* Parent baseline for Seccomp_filters: under an inherited filter
+     * (CI containers) the worker reports Seccomp: 2 before it ever
+     * installs its own, so "own filter installed" means strictly more
+     * filters than the parent started with.  Falls back to Seccomp: 2
+     * when the field is absent on either side. */
+    if (read_proc_status(getpid(), self_status, sizeof(self_status)) == 0 &&
+        status_value(self_status, "Seccomp_filters", 10,
+                     &baseline_filters) == 0)
+        have_baseline = 1;
+
+    pid = spawn_blocked_worker(&sock);
+    CHECK(pid > 0, "spawn blocked worker (fork + sandbox + fexecve)");
+    if (pid <= 0)
+        return;
+    /* Poll until the worker has installed its own filter and is
+     * blocked in recv(); it stays there until we send. */
+    for (tries = 0; tries < 1000 && !seccomp_on; tries++) {
+        struct timespec req = { 0, 5000000L };
+
+        if (read_proc_status(pid, status, sizeof(status)) == 0) {
+            unsigned long long filters = 0;
+
+            if (have_baseline &&
+                status_value(status, "Seccomp_filters", 10, &filters) == 0) {
+                if (filters > baseline_filters)
+                    seccomp_on = 1;
+            } else if (status_value(status, "Seccomp", 10, &v) == 0 && v == 2) {
+                seccomp_on = 1;
+            }
+        }
+        if (!seccomp_on)
+            nanosleep(&req, NULL);
+    }
+    CHECK(seccomp_on, "blocked worker installs seccomp filter (Seccomp: 2)");
+    if (!seccomp_on) {
+        close(sock);
+        reap_bounded(pid, 3000, &wstatus, NULL);
+        return;
+    }
+    CHECK(status_all_ids(status, "Uid", AC_WORKER_UID),
+          "blocked worker Uid: all fields are the unprivileged worker uid");
+    CHECK(status_all_ids(status, "Gid", AC_WORKER_GID),
+          "blocked worker Gid: all fields are the unprivileged worker gid");
+    status_rc |= status_value(status, "CapEff", 16, &v);
+    CHECK(status_rc == 0 && v == 0, "blocked worker CapEff: 0");
+    status_rc |= status_value(status, "CapPrm", 16, &v);
+    CHECK(status_rc == 0 && v == 0, "blocked worker CapPrm: 0");
+    status_rc |= status_value(status, "CapInh", 16, &v);
+    CHECK(status_rc == 0 && v == 0, "blocked worker CapInh: 0");
+    status_rc |= status_value(status, "CapBnd", 16, &v);
+    CHECK(status_rc == 0 && v == 0, "blocked worker CapBnd: 0");
+    status_rc |= status_value(status, "NoNewPrivs", 10, &v);
+    CHECK(status_rc == 0 && v == 1, "blocked worker NoNewPrivs: 1");
+    /* Non-dumpable-after-exec is proven separately in
+     * test_non_dumpable_ancestor(): a sibling tracer proves nothing
+     * under Yama ptrace_scope=1 (it cannot attach to a dumpable
+     * sibling either), so that test uses a same-uid ANCESTOR probe
+     * with a dumpable control. */
+    CHECK(proc_fd_only(pid, 3),
+          "blocked worker has exactly one open fd: 3 (the SEQPACKET socket)");
+
+    /* Same socket, one real round trip. */
+    CHECK(exchange_one(sock, valid_json, &layer) == 1 &&
+          strcmp(layer.name, "VK_LAYER_mock") == 0 &&
+          strcmp(layer.disable_env, "DISABLE_MOCK") == 0,
+          "blocked worker completes a valid round trip");
+    close(sock);
+    CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+          WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+          "blocked worker exits 0 and is reaped by the parent");
+}
+
+/* --- non-dumpable proof that Yama cannot satisfy vacuously ---
+ *
+ * A same-uid SIBLING cannot open /proc/<pid>/environ (or ptrace) under
+ * ptrace_scope=1 whether the target is dumpable or not, and a root
+ * tracer bypasses dumpability entirely.  So the prober here is an
+ * ANCESTOR of the worker: an intermediary forks the real blocked
+ * worker, drops to uid/gid 65534 with no effective capabilities, and
+ * then opens /proc/<worker>/environ.  Ancestry satisfies Yama, the
+ * dropped uid removes any capability bypass, and only the worker's
+ * post-exec PR_SET_DUMPABLE=0 can deny the open.  Two controls forked
+ * by the same dropped ancestor pin the semantics: a dumpable 65534
+ * sleeper MUST open (else the probe itself is broken and the test
+ * fails), and a known non-dumpable 65534 sleeper MUST deny.  /proc
+ * directory ownership is kernel-version dependent (root for
+ * non-dumpable on older kernels, the cred uid on newer ones --
+ * verified 65534 for both controls on a 7.x kernel), so the worker's
+ * owner is asserted against the known non-dumpable sample's owner,
+ * and must be 0 exactly where dumpable and non-dumpable owners
+ * differ; the environ denial is the discriminating proof. */
+
+struct dumpable_probe_result {
+    int seccomp_on;
+    int drop_ok;
+    int cleanup_ok;
+    int controls_ready;
+    int worker_alive;
+    int ctrl_env_ok;
+    int worker_env_eacces;
+    int sample_env_eacces;
+    unsigned int ctrl_owner;
+    unsigned int sample_owner;
+    unsigned int worker_owner;
+};
+
+static int probe_drop_worker_uid(void)
+{
+    if (setgroups(0, NULL) < 0 ||
+        setresgid(AC_WORKER_GID, AC_WORKER_GID,
+                  AC_WORKER_GID) < 0 ||
+        setresuid(AC_WORKER_UID, AC_WORKER_UID,
+                  AC_WORKER_UID) < 0)
+        return -1;
+    return 0;
+}
+
+/* Fork a 65534 sleeveper that drops uid itself, sets its dumpability,
+ * and only THEN signals readiness on *ready_fd.  The parent waits on
+ * that signal (bounded) before probing, so a uid check alone can
+ * never race ahead of PR_SET_DUMPABLE. */
+static pid_t spawn_dumpable_sleeper(int nondumpable, int *ready_fd)
+{
+    int p[2];
+    pid_t pid;
+
+    *ready_fd = -1;
+    if (pipe2(p, O_CLOEXEC) < 0)
+        return -1;
+    pid = fork();
+    if (pid == 0) {
+        char byte = 'R';
+
+        close(p[0]);
+        if (probe_drop_worker_uid() < 0)
+            _exit(19);
+        if (prctl(PR_SET_DUMPABLE, nondumpable ? 0 : 1, 0, 0, 0) < 0)
+            _exit(20);
+        if (write(p[1], &byte, 1) != 1)
+            _exit(21);
+        close(p[1]);
+        for (;;)
+            pause();
+    }
+    close(p[1]);
+    *ready_fd = p[0];
+    return pid;
+}
+
+/* Bounded wait (2 s) for a control child's readiness byte. */
+static int probe_wait_ready(int fd)
+{
+    struct pollfd pfd;
+    int tries;
+
+    if (fd < 0)
+        return 0;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    for (tries = 0; tries < 20; tries++) {
+        int rc;
+
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, 100);
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc <= 0)
+            continue;
+        if (pfd.revents & POLLIN) {
+            char byte = 0;
+            ssize_t n = read(fd, &byte, 1);
+
+            return n == 1 && byte == 'R';
+        }
+        if (pfd.revents & (POLLHUP | POLLERR))
+            return 0;
+    }
+    return 0;
+}
+
+static int probe_environ(pid_t pid, int *err_out)
+{
+    char path[64];
+    int fd;
+
+    snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        *err_out = 0;
+        return 1;
+    }
+    *err_out = errno;
+    return 0;
+}
+
+static unsigned int probe_proc_owner(pid_t pid)
+{
+    char path[64];
+    struct stat st;
+
+    snprintf(path, sizeof(path), "/proc/%d", (int)pid);
+    if (stat(path, &st) < 0)
+        return (unsigned int)-1;
+    return (unsigned int)st.st_uid;
+}
+
+static int probe_wait_uid(pid_t pid)
+{
+    char status[8192];
+    int tries;
+
+    for (tries = 0; tries < 200; tries++) {
+        struct timespec req = { 0, 5000000L };
+
+        if (read_proc_status(pid, status, sizeof(status)) == 0 &&
+            status_all_ids(status, "Uid", AC_WORKER_UID))
+            return 1;
+        nanosleep(&req, NULL);
+    }
+    return 0;
+}
+
+static int probe_worker_seccomp(pid_t pid)
+{
+    char status[8192];
+    char self_status[8192];
+    unsigned long long v = 0, baseline_filters = 0;
+    int have_baseline = 0, tries;
+
+    if (read_proc_status(getpid(), self_status, sizeof(self_status)) == 0 &&
+        status_value(self_status, "Seccomp_filters", 10,
+                     &baseline_filters) == 0)
+        have_baseline = 1;
+    for (tries = 0; tries < 400; tries++) {
+        struct timespec req = { 0, 5000000L };
+
+        if (read_proc_status(pid, status, sizeof(status)) == 0) {
+            unsigned long long filters = 0;
+
+            if (have_baseline &&
+                status_value(status, "Seccomp_filters", 10, &filters) == 0) {
+                if (filters > baseline_filters)
+                    return 1;
+            } else if (status_value(status, "Seccomp", 10, &v) == 0 && v == 2)
+                return 1;
+        }
+        nanosleep(&req, NULL);
+    }
+    return 0;
+}
+
+/* 1 iff /proc/<pid>/stat exists and its state field (after the last
+ * ')') is not Z.  A zombie worker would report the same owner and
+ * EACCES environ as a live non-dumpable one, so liveness must be
+ * rechecked AFTER the probe reads, not only before them. */
+static int probe_worker_not_zombie(pid_t pid)
+{
+    char path[64];
+    char buf[1024];
+    char *rp;
+    int fd;
+    size_t total = 0;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    while (total < sizeof(buf) - 1) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    rp = strrchr(buf, ')');
+    return rp != NULL && rp[1] == ' ' && rp[2] != '\0' && rp[2] != 'Z';
+}
+
+static void test_non_dumpable_ancestor(void)
+{
+    int pipefd[2] = { -1, -1 };
+    int sv[2] = { -1, -1 };
+    int exe_fd = -1;
+    struct dumpable_probe_result result;
+    pid_t mid, reaped_mid = -1;
+    int wstatus = 0;
+
+    memset(&result, 0, sizeof(result));
+    result.ctrl_owner = result.sample_owner = result.worker_owner =
+        (unsigned int)-1;
+    if (pipe(pipefd) < 0 || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC,
+                                       0, sv) < 0 ||
+        (exe_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC)) < 0) {
+        CHECK(0, "ancestor-probe setup (pipe/socketpair/exe fd)");
+        if (pipefd[0] >= 0)
+            close(pipefd[0]);
+        if (pipefd[1] >= 0)
+            close(pipefd[1]);
+        if (sv[0] >= 0)
+            close(sv[0]);
+        if (sv[1] >= 0)
+            close(sv[1]);
+        if (exe_fd >= 0)
+            close(exe_fd);
+        return;
+    }
+    mid = fork();
+    if (mid == 0) {
+        struct dumpable_probe_result r;
+        pid_t wpid, ctrl = -1, sample = -1;
+        const char *p;
+        size_t left;
+
+        memset(&r, 0, sizeof(r));
+        r.ctrl_owner = r.sample_owner = r.worker_owner = (unsigned int)-1;
+        r.cleanup_ok = 1;
+        close(pipefd[0]);
+        close(sv[0]);
+        /* Controls BEFORE the worker: they drop uid themselves and
+         * signal after PR_SET_DUMPABLE, and that setup (bounded 2 s
+         * readiness waits) must never eat into the worker's 1 s
+         * self-kill alarm window.  Controls stay alive through the
+         * probe below; the worker timeout is production behaviour
+         * and is not touched. */
+        {
+            int ctrl_ready = -1, sample_ready = -1;
+            int ctrl_signalled, sample_signalled;
+
+            ctrl = spawn_dumpable_sleeper(0, &ctrl_ready);
+            sample = spawn_dumpable_sleeper(1, &sample_ready);
+            ctrl_signalled = probe_wait_ready(ctrl_ready);
+            sample_signalled = probe_wait_ready(sample_ready);
+            if (ctrl_ready >= 0)
+                close(ctrl_ready);
+            if (sample_ready >= 0)
+                close(sample_ready);
+            r.controls_ready = ctrl_signalled && sample_signalled &&
+                               (ctrl <= 0 || probe_wait_uid(ctrl)) &&
+                               (sample <= 0 || probe_wait_uid(sample));
+        }
+        wpid = fork();
+        if (wpid == 0) {
+            close(pipefd[1]);
+            ac_worker_exec(exe_fd, sv[1], AC_VKLAYER_WORKER_CMD);  /* noreturn */
+            _exit(126);
+        }
+        close(sv[1]);
+        close(exe_fd);
+        if (wpid > 0)
+            r.seccomp_on = probe_worker_seccomp(wpid);
+        r.drop_ok = probe_drop_worker_uid() == 0;
+        if (r.drop_ok) {
+            int err = 0;
+
+            if (wpid > 0) {
+                int st = 0;
+                pid_t wr = waitpid(wpid, &st, WNOHANG);
+
+                r.worker_alive = (wr == 0 && kill(wpid, 0) == 0);
+                if (r.worker_alive) {
+                    int st2 = 0;
+
+                    r.worker_owner = probe_proc_owner(wpid);
+                    r.worker_env_eacces =
+                        !probe_environ(wpid, &err) && err == EACCES;
+                    /* Recheck AFTER the reads: if the alarm fired in
+                     * between, the worker is a zombie that mimics the
+                     * live non-dumpable results above.  Still WNOHANG-
+                     * unreaped and not state Z proves it was alive
+                     * through the probe window (it is reaped only in
+                     * cleanup below). */
+                    r.worker_alive =
+                        waitpid(wpid, &st2, WNOHANG) == 0 &&
+                        probe_worker_not_zombie(wpid);
+                }
+            }
+            if (ctrl > 0) {
+                r.ctrl_owner = probe_proc_owner(ctrl);
+                r.ctrl_env_ok = probe_environ(ctrl, &err);
+            }
+            if (sample > 0) {
+                r.sample_owner = probe_proc_owner(sample);
+                r.sample_env_eacces =
+                    !probe_environ(sample, &err) && err == EACCES;
+            }
+        }
+        if (ctrl > 0) {
+            kill(ctrl, SIGKILL);
+            if (waitpid(ctrl, NULL, 0) != ctrl)
+                r.cleanup_ok = 0;
+        }
+        if (sample > 0) {
+            kill(sample, SIGKILL);
+            if (waitpid(sample, NULL, 0) != sample)
+                r.cleanup_ok = 0;
+        }
+        if (wpid > 0) {
+            int st = 0;
+
+            kill(wpid, SIGKILL);
+            if (waitpid(wpid, &st, 0) != wpid)
+                r.cleanup_ok = 0;
+        }
+        p = (const char *)&r;
+        left = sizeof(r);
+        while (left > 0) {
+            ssize_t n = write(pipefd[1], p, left);
+
+            if (n <= 0)
+                break;
+            p += (size_t)n;
+            left -= (size_t)n;
+        }
+        _exit(0);
+    }
+    close(pipefd[1]);
+    /* Keep sv[0] (the worker's peer) OPEN in this outer parent until
+     * the helper has finished probing and been reaped: closing the
+     * last copy makes the worker see EOF and exit, and the probe
+     * would then inspect a dead process (a vacuous pass).  Closed
+     * below on every path out of this function. */
+    close(sv[1]);
+    close(exe_fd);
+    CHECK(mid > 0, "fork same-uid ancestor probe helper");
+    if (mid <= 0) {
+        close(pipefd[0]);
+        close(sv[0]);
+        return;
+    }
+    {
+        char *p = (char *)&result;
+        size_t left = sizeof(result);
+
+        while (left > 0) {
+            ssize_t n = read(pipefd[0], p, left);
+
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            p += (size_t)n;
+            left -= (size_t)n;
+        }
+        close(pipefd[0]);
+    }
+    while ((reaped_mid = waitpid(mid, &wstatus, 0)) < 0 && errno == EINTR)
+        ;
+    CHECK(reaped_mid == mid && WIFEXITED(wstatus) &&
+          WEXITSTATUS(wstatus) == 0,
+          "ancestor probe helper reaped");
+    close(sv[0]);   /* peer held open through the probe; now released */
+    if (reaped_mid != mid)
+        return;
+    CHECK(result.seccomp_on,
+          "ancestor-spawned worker installed its seccomp filter");
+    CHECK(result.drop_ok,
+          "ancestor helper dropped to the unprivileged worker uid");
+    CHECK(result.controls_ready,
+          "both controls signalled readiness after PR_SET_DUMPABLE");
+    CHECK(result.worker_alive,
+          "worker still alive (peer socket held open) when probed");
+    CHECK(result.ctrl_env_ok,
+          "control: same-uid ancestor opens dumpable 65534 control "
+          "environ (probe can succeed, denial below is not vacuous)");
+    CHECK(result.sample_env_eacces,
+          "control: known non-dumpable 65534 sample environ denied");
+    CHECK(result.worker_env_eacces,
+          "blocked worker environ EACCES to same-uid ancestor "
+          "(non-dumpable after exec)");
+    CHECK(result.worker_owner == result.sample_owner,
+          "worker /proc owner matches known non-dumpable sample owner");
+    if (result.sample_owner != result.ctrl_owner)
+        CHECK(result.sample_owner == 0 && result.worker_owner == 0,
+              "non-dumpable /proc owner is root where the kernel "
+              "exposes that distinction");
+    else
+        CHECK(result.worker_owner == AC_WORKER_UID,
+              "worker /proc owner is cred uid (this kernel reports "
+              "cred owner regardless of dumpable; environ check "
+              "above discriminates)");
+    CHECK(result.cleanup_ok,
+          "ancestor helper killed and reaped worker and controls");
+}
+
+/* Forbidden-syscall canary in a freshly exec'd copy of this binary:
+ * hidden "__ac_vklayer_test_forbidden" mode installs the worker's
+ * filter, then issues the syscall.  Death must be SIGSYS. */
+static void test_forbidden_exec(long syscall_nr, const char *what)
+{
+    char nr_arg[32];
+    char *const argv_copy[] = {
+        (char *)"vklayer_privsep_test", (char *)"__ac_vklayer_test_forbidden",
+        nr_arg, NULL
+    };
+    char *const envp_copy[] = { NULL };
+    pid_t pid;
+    int wstatus = 0;
+
+    snprintf(nr_arg, sizeof(nr_arg), "%ld", syscall_nr);
+    pid = fork();
+    if (pid == 0) {
+        execve("/proc/self/exe", argv_copy, envp_copy);
+        _exit(127);
+    }
+    CHECK(pid > 0, "fork forbidden-syscall canary");
+    if (pid <= 0)
+        return;
+    {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid, "forbidden-syscall child actually reaped");
+        if (reaped != pid)
+            return;
+    }
+    CHECK(WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS, what);
+}
+
+/* The hidden worker subcommand must refuse to run (exit 126) unless
+ * fd 3 is a SOCK_SEQPACKET socket and nothing else is open.  The
+ * extra-fd case is ISOLATED: stdio and every unrelated fd are closed,
+ * exactly one extra non-CLOEXEC fd above 3 remains, so a gate that
+ * rejected open stdio but ignored fds above 3 would still be caught.
+ * The control case closes that fd and must complete a round trip. */
+static void test_worker_entry_refusal(void)
+{
+    static const char valid_json[] =
+        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+    char *const argv_copy[] = {
+        (char *)"vklayer_privsep_test", (char *)AC_VKLAYER_WORKER_CMD,
+        (char *)"3", NULL
+    };
+    char *const envp_copy[] = { NULL };
+    pid_t pid;
+    int wstatus = 0;
+
+    /* fd 3 is a regular file, not a socket. */
+    pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDONLY);
+
+        if (fd < 0 || dup2(fd, 3) < 0)
+            _exit(127);
+        execve("/proc/self/exe", argv_copy, envp_copy);
+        _exit(127);
+    }
+    CHECK(pid > 0, "fork worker-entry refusal (regular file) test");
+    if (pid > 0) {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid && WIFEXITED(wstatus) &&
+              WEXITSTATUS(wstatus) == 126,
+              "worker refuses fd 3 that is not a SEQPACKET socket");
+    }
+
+    /* Isolated: fd 3 is the valid socket, stdio closed, exactly one
+     * extra non-CLOEXEC fd above 3 open. */
+    pid = fork();
+    if (pid == 0) {
+        int sv[2];
+        int extra, fd;
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
+            _exit(127);
+        extra = open("/dev/null", O_RDONLY);  /* deliberately no CLOEXEC */
+        if (extra < 0 || dup2(sv[1], 3) < 0)
+            _exit(127);
+        for (fd = 0; fd < 4096; fd++)
+            if (fd != 3 && fd != extra)
+                close(fd);
+        execve("/proc/self/exe", argv_copy, envp_copy);
+        _exit(127);
+    }
+    CHECK(pid > 0, "fork worker-entry refusal (isolated extra fd) test");
+    if (pid > 0) {
+        pid_t reaped;
+
+        while ((reaped = waitpid(pid, &wstatus, 0)) < 0 && errno == EINTR)
+            ;
+        CHECK(reaped == pid && WIFEXITED(wstatus) &&
+              WEXITSTATUS(wstatus) == 126,
+              "worker refuses one extra fd above 3 (stdio closed)");
+    }
+
+    /* Control: same isolation but the extra fd is closed, so fd 3 is
+     * the only open fd -- the worker must run and answer. */
+    {
+        int sv[2];
+        struct ac_implicit_layer layer;
+        int rc;
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0) {
+            CHECK(0, "control socketpair");
+            return;
+        }
+        pid = fork();
+        if (pid == 0) {
+            int fd;
+
+            if (dup2(sv[1], 3) < 0)
+                _exit(127);
+            for (fd = 0; fd < 4096; fd++)
+                if (fd != 3)
+                    close(fd);
+            execve("/proc/self/exe", argv_copy, envp_copy);
+            _exit(127);
+        }
+        close(sv[1]);
+        CHECK(pid > 0, "fork worker-entry control (only fd 3 open) test");
+        if (pid <= 0) {
+            close(sv[0]);
+            return;
+        }
+        rc = exchange_one(sv[0], valid_json, &layer);
+        if (rc < 0)
+            kill(pid, SIGKILL);     /* no launcher alarm to end it */
+        CHECK(rc == 1 && strcmp(layer.name, "VK_LAYER_mock") == 0,
+              "control worker (only fd 3) completes a valid round trip");
+        close(sv[0]);
+        CHECK(reap_bounded(pid, 3000, &wstatus, NULL) == 0 &&
+              WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+              "control worker exits 0 and is reaped");
+    }
+}
+
+/* A worker that is never sent input must kill itself (alarm) inside
+ * its bound, and the parent must reap it. */
+static void test_hung_worker(void)
+{
+    int sock = -1, wstatus = 0;
+    long elapsed = 0;
+    pid_t pid = spawn_blocked_worker(&sock);
+
+    CHECK(pid > 0, "spawn hung worker");
+    if (pid <= 0)
+        return;
+    CHECK(reap_bounded(pid, 6000, &wstatus, &elapsed) == 0,
+          "hung worker is reaped by the parent within 6s");
+    CHECK(WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGALRM,
+          "hung worker killed by its own alarm (SIGALRM)");
+    CHECK(elapsed >= 500 && elapsed < 6000,
+          "hung worker death time is the armed ~1s bound, not parent kill");
+    close(sock);
+}
+
+/* What parsing in this process says about one manifest. */
+static int same_as_in_process(const char *json, size_t len)
+{
+    const struct ac_manifest_buf m = { (char *)json, len };
+    struct ac_implicit_layer here, there;
+    unsigned char found = 2;
+    int want = ac_parse_layer_manifest(json, len, &here);
+
+    memset(&there, 0xff, sizeof(there));
+    return ac_vklayer_worker_parse(&m, 1, &there, &found) == 1 &&
+           found == want && memcmp(&here, &there, sizeof(here)) == 0;
+}
+
+static void test_round_trips(void)
+{
+    static const char *const manifests[] = {
+        "{\"layer\":{\"name\":\"VK_LAYER_a\",\"library_path\":\"/a.so\","
+        "\"disable_environment\":{\"NO_A\":\"1\"}}}",
+        "{\"name\":\"VK_LAYER_b\",\"library_path\":\"/b.so\"}",
+        "{\"name\":\"VK_LAYER_no_library\"}",
+        "{\"library_path\":\"/no_name.so\"}",
+        "not json at all",
+        "{\"name\":\"unterminated",
+        "{\"name\":\"trailing backslash\\",
+        "{\"name\":\"esc\\\"aped\",\"library_path\":\"C:\\\\x\"}",
+        "{\"name\":\"\",\"library_path\":\"\"}",
+        "{\"name\" : \"n\" , \"library_path\"\n:\t\"l\"",
+    };
+    static char big[AC_MANIFEST_MAX_BYTES];
+    size_t i, off;
+    int same = 1;
+
+    for (i = 0; i < sizeof(manifests) / sizeof(manifests[0]); i++)
+        same &= same_as_in_process(manifests[i], strlen(manifests[i]));
+    CHECK(same, "worker and in-process parsing agree on small manifests");
+
+    memset(big, ' ', sizeof(big));
+    off = (size_t)snprintf(big, sizeof(big), "{\"name\":\"");
+    memset(big + off, 'N', 1000);       /* cut to fit the reply */
+    off += 1000;
+    memcpy(big + off, "\",\"library_path\":\"/x\"", 21);
+    CHECK(same_as_in_process(big, sizeof(big) - 1),
+          "and on the largest one, with an overlong name");
+    memset(big, 0, sizeof(big));
+    CHECK(same_as_in_process(big, sizeof(big) - 1), "and on zero bytes");
+    memset(big, 0xff, sizeof(big));
+    CHECK(same_as_in_process(big, sizeof(big) - 1), "and on 0xff bytes");
+}
+
+static void test_batch(void)
+{
+    static char text[AC_VKLAYER_BATCH_MAX][96];
+    struct ac_manifest_buf m[AC_VKLAYER_BATCH_MAX];
+    struct ac_implicit_layer out[AC_VKLAYER_BATCH_MAX];
+    unsigned char found[AC_VKLAYER_BATCH_MAX];
+    struct timespec t0, t1;
+    char want[32];
+    unsigned int i, ok = 0;
+
+    for (i = 0; i < AC_VKLAYER_BATCH_MAX; i++) {
+        /* Every third one is no layer. */
+        snprintf(text[i], sizeof(text[i]), "{\"name\":\"L%u\"%s}", i,
+                 i % 3 ? ",\"library_path\":\"/l.so\"" : "");
+        m[i].json = text[i];
+        m[i].len = strlen(text[i]);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(ac_vklayer_worker_parse(m, AC_VKLAYER_BATCH_MAX, out, found) ==
+          AC_VKLAYER_BATCH_MAX, "one worker answers a full batch");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fprintf(stderr, "privsep: a batch of %d took %ld ms\n",
+            AC_VKLAYER_BATCH_MAX, elapsed_ms(&t0, &t1));
+    for (i = 0; i < AC_VKLAYER_BATCH_MAX; i++) {
+        snprintf(want, sizeof(want), "L%u", i);
+        ok += i % 3 ? found[i] && strcmp(out[i].name, want) == 0
+                    : !found[i] && out[i].name[0] == '\0';
+    }
+    CHECK(ok == AC_VKLAYER_BATCH_MAX, "each reply belongs to its manifest");
+}
+
+static int probe_ok(void)
+{
+    return ac_vklayer_worker_probe();
+}
+
+/* A descriptor above the worker's, without close-on-exec, must not reach
+ * it: the worker would refuse to run. */
+static void test_leaked_fd(void)
+{
+    int tmp = open("/dev/null", O_RDONLY);
+    int leaked = tmp >= 0 ? fcntl(tmp, F_DUPFD, 200) : -1;
+
+    if (tmp >= 0)
+        close(tmp);
+    CHECK(leaked >= 200 && probe_ok(),
+          "a worker starts despite an inheritable descriptor");
+    if (leaked >= 0)
+        close(leaked);
+}
+
+/* Runs fn() in a child; 1 when it returned nonzero there. */
+static int in_child(int (*fn)(void))
+{
+    int wstatus = 0;
+    pid_t pid = fork();
+
+    if (pid == 0)
+        _exit(fn() ? 0 : 1);
+    return pid > 0 && waitpid(pid, &wstatus, 0) == pid &&
+           WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+}
+
+static int closed_stdio(void)
+{
+    close(0);
+    close(1);
+    close(2);
+    return probe_ok();
+}
+
+/* The daemon's signal state must not reach the worker: a blocked or ignored
+ * SIGALRM would disable its own time limit. */
+static int blocked_signals(void)
+{
+    sigset_t all;
+    int sock, wstatus = 0;
+    pid_t pid;
+
+    sigfillset(&all);
+    if (sigprocmask(SIG_SETMASK, &all, NULL) != 0 ||
+        signal(SIGALRM, SIG_IGN) == SIG_ERR)
+        return 0;
+    pid = spawn_blocked_worker(&sock);
+    return pid > 0 && reap_bounded(pid, 6000, &wstatus, NULL) == 0 &&
+           WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGALRM;
+}
+
+/* The close_range() replacement for kernels before 5.9, with descriptors
+ * above a lowered limit. */
+static int close_range_fallback(void)
+{
+    struct rlimit rl;
+    int fd = open("/dev/null", O_RDONLY), i;
+
+    for (i = 100; i < 700; i++)
+        if (dup2(fd, i) < 0)
+            return 0;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 0;
+    rl.rlim_cur = 50;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 0;
+    ac_worker_close_range_enosys(101, ~0U);
+    for (i = 101; i < 700; i++)
+        if (fcntl(i, F_GETFD) != -1)
+            return 0;
+    return fcntl(100, F_GETFD) != -1 && fcntl(fd, F_GETFD) != -1;
+}
+
+/* No free slot to track another worker that won't die. */
+static void test_stale_table(void)
+{
+    int i, sock;
+    pid_t pid, held = fork();
+
+    if (held == 0)
+        for (;;)
+            pause();
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+        g_ac_worker_stale_pids[i] = held;
+    CHECK(held > 0 && ac_worker_spawn(AC_VKLAYER_WORKER_CMD, &sock, &pid) == -1 &&
+          errno == EAGAIN, "no worker is started that couldn't be tracked");
+    if (held > 0) {
+        kill(held, SIGKILL);
+        waitpid(held, NULL, 0);
+    }
+    CHECK(probe_ok(), "and they start again once the old ones are gone");
+}
+
+/* --- Peers that break the protocol. ----------------------------------- */
+
+enum fake {
+    FAKE_GOOD, FAKE_SILENT, FAKE_EXIT, FAKE_SHORT, FAKE_LONG, FAKE_MAGIC,
+    FAKE_INDEX, FAKE_STATUS, FAKE_NO_NUL, FAKE_AFTER_NUL, FAKE_HIDDEN_LAYER,
+    FAKE_COUNT
+};
+
+static const char *const fake_what[FAKE_COUNT] = {
+    [FAKE_GOOD] = "control: a peer that follows the protocol is believed",
+    [FAKE_SILENT] = "one that never answers times out",
+    [FAKE_EXIT] = "one that exits is a failure",
+    [FAKE_SHORT] = "a short reply is refused",
+    [FAKE_LONG] = "an oversized reply is refused",
+    [FAKE_MAGIC] = "a reply with another magic is refused",
+    [FAKE_INDEX] = "a reply for another manifest is refused",
+    [FAKE_STATUS] = "an unknown status is refused",
+    [FAKE_NO_NUL] = "an unterminated string is refused",
+    [FAKE_AFTER_NUL] = "bytes after a string's end are refused",
+    [FAKE_HIDDEN_LAYER] = "a layer in a \"no layer\" reply is refused",
+};
+
+static _Noreturn void fake_peer(int sock, enum fake mode)
+{
+    static struct ac_vklayer_request req;
+    static struct {
+        struct ac_vklayer_reply rep;
+        char extra;
+    } out;
+    size_t len = sizeof(out.rep);
+    uint32_t i;
+
+    for (i = 0; recv(sock, &req, sizeof(req), 0) > 0; i++) {
+        memset(&out, 0, sizeof(out));
+        out.rep.magic = AC_VKLAYER_WIRE_MAGIC;
+        out.rep.index = i;
+        out.rep.status = 1;
+        strcpy(out.rep.layer.name, "fake");
+        if (i == 1) {           /* the first reply is always good */
+            switch (mode) {
+            case FAKE_SILENT:  pause(); break;
+            case FAKE_EXIT:    _exit(0);
+            case FAKE_SHORT:   len--; break;
+            case FAKE_LONG:    len = sizeof(out); break;
+            case FAKE_MAGIC:   out.rep.magic++; break;
+            case FAKE_INDEX:   out.rep.index = 0; break;
+            case FAKE_STATUS:  out.rep.status = 2; break;
+            case FAKE_NO_NUL:
+                memset(out.rep.layer.library_path, 'x',
+                       sizeof(out.rep.layer.library_path));
+                break;
+            case FAKE_AFTER_NUL:    out.rep.layer.disable_env[9] = 'x'; break;
+            case FAKE_HIDDEN_LAYER: out.rep.status = 0; break;
+            default:           break;
+            }
+        }
+        if (write(sock, &out, len) < 0)
+            _exit(1);
+    }
+    _exit(0);
+}
+
+static void test_fake_peers(void)
+{
+    static char json[] = "{}";
+    const struct ac_manifest_buf m[3] = {
+        { json, 2 }, { json, 2 }, { json, 2 }
+    };
+    int mode;
+
+    for (mode = 0; mode < FAKE_COUNT; mode++) {
+        struct ac_implicit_layer out[3];
+        unsigned char found[3] = { 0 };
+        struct timespec t0, t1;
+        unsigned int done = 99;
+        int sv[2];
+        pid_t pid;
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+            CHECK(0, "socketpair for a fake peer");
+            return;
+        }
+        pid = fork();
+        if (pid == 0) {
+            close(sv[0]);
+            fake_peer(sv[1], (enum fake)mode);
+        }
+        close(sv[1]);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (pid > 0)
+            done = ac_vklayer_exchange(sv[0], m, 3, out, found);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        close(sv[0]);
+        if (pid > 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+        }
+        CHECK(done == (mode == FAKE_GOOD ? 3U : 1U) && found[0] == 1 &&
+              strcmp(out[0].name, "fake") == 0 &&
+              elapsed_ms(&t0, &t1) < AC_VKLAYER_DEADLINE_MS + 500,
+              fake_what[mode]);
+    }
+}
+
+/* --- Whole scans. ------------------------------------------------------ */
+
+static char tmpdir[] = "/tmp/ac_privsep_XXXXXX";
+
+static int remove_entry(const char *path, const struct stat *st, int type,
+                        struct FTW *ftw)
+{
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
+}
+
+/* Files `from`..`to`-1, each a layer named VK_LAYER_T<number>. */
+static int make_layers(int from, int to)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    int i;
+
+    for (i = from; i < to; i++) {
+        snprintf(path, sizeof(path), "%s/l%03d.json", tmpdir, i);
+        f = fopen(path, "w");
+        if (!f)
+            return -1;
+        fprintf(f, "{\"name\":\"VK_LAYER_T%d\",\"library_path\":\"/t.so\"%s}",
+                i, i == 0 ? ",\"disable_environment\":{\"AC_T_OFF\":\"1\"}"
+                          : "");
+        if (fclose(f) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* The real scan of a process that looks for layers in tmpdir only. */
+static int scan_target(int disabled, struct ac_implicit_layer *out)
+{
+    char env_path[PATH_MAX];
+    char *argv[] = { (char *)"sleep", (char *)"30", NULL };
+    char *envp[] = { env_path, disabled ? (char *)"AC_T_OFF=1" : NULL, NULL };
+    char exe[64], target[PATH_MAX];
+    pid_t pid;
+    int i, n = -100;
+
+    snprintf(env_path, sizeof(env_path), "VK_IMPLICIT_LAYER_PATH=%s", tmpdir);
+    pid = fork();
+    if (pid == 0) {
+        execve("/bin/sleep", argv, envp);
+        _exit(127);
+    }
+    if (pid < 0)
+        return -100;
+    snprintf(exe, sizeof(exe), "/proc/%d/exe", (int)pid);
+    for (i = 0; i < 400; i++) {         /* until it has run execve() */
+        struct timespec req = { 0, 5000000L };
+        ssize_t len = readlink(exe, target, sizeof(target) - 1);
+
+        if (len > 0) {
+            target[len] = '\0';
+            if (!strstr(target, "vklayer_privsep_test"))
+                break;
+        }
+        nanosleep(&req, NULL);
+    }
+    if (i < 400)
+        n = ac_scan_active_implicit_layers(pid, out, AC_MAX_IMPLICIT_LAYERS);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    return n;
+}
+
+/* The scan with every slot for tracking workers taken, so that none can be
+ * started. */
+static int scan_without_workers(struct ac_implicit_layer *out)
+{
+    pid_t held = fork();
+    int i, n;
+
+    if (held == 0)
+        for (;;)
+            pause();
+    if (held < 0)
+        return -100;
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+        g_ac_worker_stale_pids[i] = held;
+    n = scan_target(0, out);
+    kill(held, SIGKILL);
+    waitpid(held, NULL, 0);
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+        g_ac_worker_stale_pids[i] = 0;
+    return n;
+}
+
+static void test_scans(void)
+{
+    static struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
+    int n;
+
+    CHECK(mkdtemp(tmpdir) != NULL && make_layers(0, 3) == 0, "scan fixture");
+
+    unsetenv("AC_PRIVSEP");
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+    CHECK(ac_privsep_mode() == AC_PRIVSEP_WORKER,
+          "a worker is used by default");
+    n = scan_target(0, layers);
+    CHECK(n == 3, "a scan through the worker finds every layer");
+    n = scan_target(1, layers);
+    CHECK(n == 2, "and still honours a layer's disable variable");
+    n = scan_without_workers(layers);
+    CHECK(n == -1 && g_implicit_scan_partial == 0 &&
+          strstr(g_implicit_scan_why, "parser process") != NULL &&
+          ac_privsep_mode() == AC_PRIVSEP_WORKER,
+          "a worker that fails later makes the scan inconclusive, not "
+          "parsed in-process");
+
+    CHECK(make_layers(3, AC_MAX_IMPLICIT_LAYERS) == 0 &&
+          scan_target(0, layers) == AC_MAX_IMPLICIT_LAYERS,
+          "as many layers as the scan can hold are found");
+    CHECK(make_layers(AC_MAX_IMPLICIT_LAYERS, AC_MAX_IMPLICIT_LAYERS + 1) == 0 &&
+          scan_target(0, layers) == -1 &&
+          g_implicit_scan_partial == AC_MAX_IMPLICIT_LAYERS &&
+          strstr(g_implicit_scan_why, "can hold") != NULL,
+          "one more is inconclusive, and the others are still reported");
+
+    setenv("AC_PRIVSEP", "required", 1);
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+    n = scan_without_workers(layers);
+    CHECK(n == -1 && ac_privsep_mode() == AC_PRIVSEP_REQUIRED,
+          "\"required\" never parses in-process");
+    setenv("AC_PRIVSEP", "off", 1);
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+    n = scan_without_workers(layers);
+    CHECK(n == -1 && g_implicit_scan_partial == AC_MAX_IMPLICIT_LAYERS,
+          "\"off\" needs no worker");
+    unsetenv("AC_PRIVSEP");
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+    n = scan_without_workers(layers);
+    CHECK(g_implicit_scan_partial == AC_MAX_IMPLICIT_LAYERS &&
+          ac_privsep_mode() == AC_PRIVSEP_FALLBACK,
+          "without either, no working worker at first use means in-process");
+    nftw(tmpdir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0)
+        ac_vklayer_worker_main(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "__ac_vklayer_test_forbidden") == 0) {
+        long nr = strtol(argv[2], NULL, 10);
+
+        if (ac_vklayer_seccomp_install() < 0)
+            _exit(125);
+        (void)syscall(nr, 0, 0, 0, 0, 0, 0);
+        _exit(126);     /* the call returned instead of killing us */
+    }
+
+    if (geteuid() != 0) {
+        fprintf(stderr, "FAIL: vklayer_privsep_test must run as root\n");
+        return 1;
+    }
+    /* As in the daemon. */
+    signal(SIGPIPE, SIG_IGN);
+
+    test_blocked_worker_status();
+    test_non_dumpable_ancestor();
+    test_forbidden_exec(SYS_openat, "openat kills a worker with SIGSYS");
+    test_forbidden_exec(SYS_socket, "socket kills a worker with SIGSYS");
+    test_forbidden_exec(SYS_execve, "execve kills a worker with SIGSYS");
+    test_forbidden_exec(SYS_kill, "kill kills a worker with SIGSYS");
+    test_forbidden_exec(SYS_mmap, "mmap kills a worker with SIGSYS");
+#ifdef __x86_64__
+    test_forbidden_exec((long)SYS_write | __X32_SYSCALL_BIT,
+                        "an x32 call kills a worker with SIGSYS");
+#endif
+    test_worker_entry_refusal();
+    test_hung_worker();
+    test_round_trips();
+    test_batch();
+    test_leaked_fd();
+    CHECK(in_child(closed_stdio), "a worker starts with stdio closed");
+    CHECK(in_child(blocked_signals),
+          "blocked and ignored signals don't disable its time limit");
+    CHECK(in_child(close_range_fallback),
+          "the close_range() fallback closes descriptors above the limit");
+    test_stale_table();
+    test_fake_peers();
+    test_scans();
+
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    fprintf(stderr, "all privsep checks passed\n");
+    return 0;
+}
