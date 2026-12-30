@@ -177,7 +177,7 @@ int main(void)
                           "VK_INSTANCE_LAYERS=VK_LAYER_AC_TEST_SMALL", NULL };
     char *big_nohit_env[PAD_STRS + 1];
     struct ac_environ_query q[2];
-    char val[512];
+    char val[AC_ENVIRON_VAL_LEN];
     pid_t pid;
     enum ac_value_cut cut;
     int i, rc;
