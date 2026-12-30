@@ -1823,7 +1823,23 @@ struct ac_environ_query {
 
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars);
-static int ac_read_ld_preload(int pid, char *out, size_t outsz, int *incomplete);
+
+/* Why a reported value is only a prefix of the real one. */
+enum ac_value_cut {
+    AC_CUT_NONE = 0,
+    AC_CUT_LENGTH,      /* longer than the value buffer */
+    AC_CUT_READ         /* the environ read limit fell inside it */
+};
+
+static enum ac_value_cut ac_environ_value_cut(const struct ac_environ_query *q)
+{
+    if (q->incomplete)
+        return AC_CUT_READ;
+    return q->truncated ? AC_CUT_LENGTH : AC_CUT_NONE;
+}
+
+static int ac_read_ld_preload(int pid, char *out, size_t outsz,
+                              enum ac_value_cut *cut);
 
 static const char *const AC_VK_LAYER_ENV_VARS[] = {
     "VK_INSTANCE_LAYERS",
@@ -1841,8 +1857,8 @@ static const char *const AC_VK_LAYER_ENV_VARS[] = {
 static int check_ld_preload(int pid)
 {
     char val[AC_ENVIRON_VAL_LEN];
-    int incomplete = 0;
-    int rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+    enum ac_value_cut cut = AC_CUT_NONE;
+    int rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
 
     if (rc < 0) {
         printf("  LD_PRELOAD check: could not read /proc/%d/environ (%s)\n",
@@ -1856,7 +1872,7 @@ static int check_ld_preload(int pid)
     printf("  LD_PRELOAD check: %s%s\n"
            "    (informational only -- also used by legitimate overlay/compat\n"
            "     tools like MangoHud, gamemode, gamescope; not a verdict)\n",
-           val, incomplete ? " [value cut off: environ was truncated]" : "");
+           val, cut != AC_CUT_NONE ? " [value cut off]" : "");
     return 1;
 }
 
@@ -1866,23 +1882,25 @@ static int check_vk_layer_env(int pid)
 {
     struct ac_environ_query vars[AC_VK_LAYER_ENV_VARS_COUNT];
     unsigned int i;
-    int rc, found_any = 0;
+    int rc, saved_errno, found_any = 0;
 
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         memset(&vars[i], 0, sizeof(vars[i]));
         vars[i].name = AC_VK_LAYER_ENV_VARS[i];
     }
     rc = ac_read_environ_vars(pid, vars, AC_VK_LAYER_ENV_VARS_COUNT);
+    saved_errno = errno;    /* the printf()s below may change it */
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         if (!vars[i].found)
             continue;
         printf("  Vulkan-layer check: %s=%s%s\n", vars[i].name, vars[i].value,
-               vars[i].incomplete ? " [value cut off: environ was truncated]" : "");
+               ac_environ_value_cut(&vars[i]) != AC_CUT_NONE ?
+                   " [value cut off]" : "");
         found_any = 1;
     }
     if (rc < 0) {
         printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)%s\n",
-               pid, strerror(errno),
+               pid, strerror(saved_errno),
                found_any ? " (matches above were still reported)" : "");
         return found_any ? 1 : -1;
     }
@@ -3282,10 +3300,12 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     size_t pos;
     unsigned int i;
     int truncated;
+    int cut_entry = 0;      /* the read limit fell inside an entry */
 
     for (i = 0; i < nvars; i++) {
         vars[i].found = 0;
         vars[i].truncated = 0;
+        vars[i].incomplete = 0;
     }
 
     snprintf(path, sizeof(path), "/proc/%d/environ", pid);
@@ -3314,16 +3334,18 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
             break;
         total += (size_t)n;
     }
-    /* If the buffer is exactly full, try one more zero-byte read to
-     * distinguish "environ exactly fits" from "environ was truncated". */
+    /* If the buffer is exactly full, try to read one more byte to
+     * distinguish "environ exactly fits" from "environ was truncated". If
+     * that byte is a NUL, it ends the last entry, which is then complete. */
     if (total == AC_ENVIRON_BUF - 1) {
         char dummy;
         do {
             n = read(fd, &dummy, 1);
         } while (n < 0 && errno == EINTR);
-        if (n > 0)
+        if (n > 0) {
             truncated = 1;
-        else if (n < 0) {
+            cut_entry = dummy != '\0';
+        } else if (n < 0) {
             close(fd);
             free(buf);
             return -1;
@@ -3358,12 +3380,12 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                 strncmp(entry, vars[i].name, nlen) == 0 && entry[nlen] == '=') {
                 snprintf(vars[i].value, sizeof(vars[i].value), "%s", entry + nlen + 1);
                 vars[i].truncated = (entry_len - nlen - 1) >= sizeof(vars[i].value);
-                /* If the read was truncated, the last entry in the buffer ends
-                 * at the synthetic NUL we added, not a real terminator from
-                 * /proc/<pid>/environ -- so its value may be missing trailing
-                 * bytes. Earlier entries (their NUL was inside the bytes we
-                 * read) are complete. */
-                vars[i].incomplete = truncated && (pos + entry_len == total);
+                /* If the read limit cut an entry, the last one in the buffer
+                 * ends at the synthetic NUL we added, not a real terminator
+                 * from /proc/<pid>/environ -- so its value is missing
+                 * trailing bytes. Earlier entries (their NUL was inside the
+                 * bytes we read) are complete. */
+                vars[i].incomplete = cut_entry && (pos + entry_len == total);
                 vars[i].found = 1;
             }
         }
@@ -3377,13 +3399,16 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     return 0;
 }
 
-static int ac_read_ld_preload(int pid, char *out, size_t outsz, int *incomplete)
+/* *cut (if non-NULL) says whether, and why, a returned value is only a
+ * prefix of the real one. */
+static int ac_read_ld_preload(int pid, char *out, size_t outsz,
+                              enum ac_value_cut *cut)
 {
     struct ac_environ_query q;
     int rc;
 
-    if (incomplete)
-        *incomplete = 0;
+    if (cut)
+        *cut = AC_CUT_NONE;
     memset(&q, 0, sizeof(q));
     q.name = "LD_PRELOAD";
     rc = ac_read_environ_vars(pid, &q, 1);
@@ -3393,8 +3418,11 @@ static int ac_read_ld_preload(int pid, char *out, size_t outsz, int *incomplete)
          * Report it rather than discarding it as "inconclusive", but
          * preserve whether the value itself was cut off mid-entry. */
         snprintf(out, outsz, "%s", q.value);
-        if (incomplete)
-            *incomplete = q.incomplete;
+        if (cut) {
+            *cut = ac_environ_value_cut(&q);
+            if (*cut == AC_CUT_NONE && strlen(q.value) >= outsz)
+                *cut = AC_CUT_LENGTH;
+        }
         return 1;
     }
     if (rc < 0)
@@ -3566,6 +3594,25 @@ static void environ_trunc_mark_warned(int pid, unsigned long long st0,
     }
 }
 
+/* Warn that `name` is set in a protected process's environment. `cut` says
+ * the value is only a prefix of the real one. The marker goes before the
+ * value, because logmsg() cuts the end of a long message and would drop a
+ * marker placed after it; a value that logmsg() itself would cut is marked
+ * too. */
+static void log_environ_observed(const struct ac_prot_item *item,
+                                 const char *name, const char *value, int cut,
+                                 const char *note)
+{
+    char head[128];
+
+    snprintf(head, sizeof(head), "pid %d (%.*s): %s", item->pid, AC_MAX_COMM,
+             item->comm, name);
+    if (strlen(head) + 1 + strlen(value) > AC_LOGMSG_BUF - 1)
+        cut = 1;
+    logmsg(LOG_WARNING, "%s%s=%s observed in environment -- %s", head,
+           cut ? " [value cut off]" : "", value, note);
+}
+
 static void check_ld_preload_periodic(void)
 {
     struct ac_prot_list pl;
@@ -3592,10 +3639,10 @@ static void check_ld_preload_periodic(void)
             continue;   /* gone before the check; retry next period */
         if (preload_already_warned(pl.items[i].pid, st0))
             continue;
-        int preload_incomplete = 0;
+        enum ac_value_cut cut = AC_CUT_NONE;
         {
             int lrc = ac_read_ld_preload(pl.items[i].pid, val, sizeof(val),
-                                         &preload_incomplete);
+                                         &cut);
 
             if (lrc < 0) {
                 if (!environ_trunc_already_warned(pl.items[i].pid, st0,
@@ -3616,14 +3663,12 @@ static void check_ld_preload_periodic(void)
         if (!proc_same_generation(pl.items[i].pid, st0))
             continue;   /* exited/reused mid-check: val may be another
                          * generation's -- discard, retry next period */
-        logmsg(LOG_WARNING, "pid %d (%.*s): %sLD_PRELOAD=%s observed in environment -- "
+        log_environ_observed(&pl.items[i], "LD_PRELOAD", val,
+               cut != AC_CUT_NONE,
                "common for legitimate overlay/compat tools (MangoHud, "
                "gamemode, gamescope) as well as library-injection hooking; "
-               "informational only, not a verdict on its own",
-               pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-               preload_incomplete ? "(value cut off by environ truncation) " : "",
-               val);
-        if (preload_incomplete &&
+               "informational only, not a verdict on its own");
+        if (cut == AC_CUT_READ &&
             !environ_trunc_already_warned(pl.items[i].pid, st0,
                                           AC_ENVIRON_TRUNC_LD_PRELOAD) &&
             proc_same_generation(pl.items[i].pid, st0)) {
@@ -3768,13 +3813,11 @@ static void check_vk_layers_periodic(void)
             for (j = 0; j < AC_VK_LAYER_ENV_VARS_COUNT; j++) {
                 if (!vars[j].found)
                     continue;
-                logmsg(LOG_WARNING, "pid %d (%.*s): %s%s=%s observed in environment -- "
+                log_environ_observed(&pl.items[i], vars[j].name, vars[j].value,
+                       ac_environ_value_cut(&vars[j]) != AC_CUT_NONE,
                        "common for legitimate overlay tools (MangoHud) as well "
                        "as Vulkan-layer-based hooking; informational only, not "
-                       "a verdict on its own",
-                       pl.items[i].pid, AC_MAX_COMM, pl.items[i].comm,
-                       vars[j].incomplete ? "(value cut off by environ truncation) " : "",
-                       vars[j].name, vars[j].value);
+                       "a verdict on its own");
             }
             if (erc < 0 && found_any &&
                 !environ_trunc_already_warned(pl.items[i].pid, st0,
