@@ -254,7 +254,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.module == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The kernel build and TCG boot alone take 43-58 minutes; same limit as
+    # kasan-boot.yml.
+    timeout-minutes: 90
     steps:
       # persist-credentials: false -- same reasoning as kasan-boot.yml:
       # no later step needs authenticated git access.
