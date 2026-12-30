@@ -81,21 +81,7 @@ jobs:
 
       - name: Fetch and prepare kernel headers (6.12 LTS, arm64)
         run: |
-          # --retry-all-errors: a plain `curl -fsSL | tar -xJ` pipe seen
-          # failing in practice with a mid-stream HTTP/2 PROTOCOL_ERROR
-          # from cdn.kernel.org, which curl's default retry logic doesn't
-          # cover (it only retries clear-cut connect/timeout failures).
-          # Downloading to a file first, rather than piping straight into
-          # tar, also avoids a real correctness risk of retrying into a
-          # live pipe: a retried request re-emits the full file from byte
-          # 0, and tar would receive that appended after whatever partial
-          # bytes the first, failed attempt already wrote -- a corrupt
-          # archive that looks like a retry succeeded when it didn't.
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
-            -o linux-6.12.tar.xz \
-            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-          tar -xJf linux-6.12.tar.xz
-          rm -f linux-6.12.tar.xz
+          ./scripts/fetch-kernel-source.sh 6.12 .
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           make -C linux-6.12 defconfig
@@ -237,6 +223,7 @@ jobs:
               # discarded the verdict reached master. A change to the
               # test is a change worth testing.
               - 'scripts/kasan_boot_test.sh'
+              - 'scripts/fetch-kernel-source.sh'
 
   # --- real-module fuzz seed: short KASAN run against the actual module ---
   # THREAT_MODEL.md's "What 'production-ready' claims today" section
