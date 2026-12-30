@@ -3505,8 +3505,8 @@ static struct ac_preload_warned g_environ_trunc_warned[AC_MAX_PROTS];
  * implicit-layer checks, and each must warn once per pid generation
  * independently: a single shared "warned" bit would let whichever check
  * runs first suppress the others. */
-#define AC_ENVIRON_TRUNC_LD_PRELOAD    0x1u
-#define AC_ENVIRON_TRUNC_VK_LAYER      0x2u
+#define AC_ENVIRON_TRUNC_LD_PRELOAD     0x1u
+#define AC_ENVIRON_TRUNC_VK_LAYER       0x2u
 #define AC_ENVIRON_TRUNC_IMPLICIT_LAYER 0x4u
 
 static void environ_trunc_warned_forget_stale(const struct ac_prot_list *pl)
@@ -4153,9 +4153,10 @@ static int ac_open_component(int dir, const char *name, int flags, char *link)
     return -1;
 }
 
-/* Opens the relative `path` from the directory `start`, inside the target's
- * root, one component at a time. openat2() can't do this: it takes
- * one descriptor, as both the starting point and the root. Starting from
+/* Opens `path` inside the target's root, one component at a time, from the
+ * directory `start` (the root itself for an absolute path). openat2() can't
+ * do this: it follows a symlink in /proc as the daemon, and it takes one
+ * descriptor, as both the starting point and the root. Starting from
  * the open directory rather than its name keeps a rename from leading the
  * scan elsewhere, and a deep directory from making the path too long.
  *
@@ -4280,10 +4281,12 @@ static int ac_target_openat(struct ac_target_fs *t, int dir, const char *path,
 {
     int fd;
 
-    /* A path that stays below `dir` needs no root. One that leaves it
-     * (EXDEV), by ".." or an absolute symlink, does. */
-    fd = ac_openat2(dir, path, flags, RESOLVE_BENEATH);
-    if (fd >= 0 || errno != EXDEV)
+    /* A path that stays below `dir` needs no root. One that leaves it by
+     * ".." (EXDEV) does. A symlink (ELOOP) is left to the walk: the kernel
+     * would follow one in /proc as the daemon, and a path missing for the
+     * daemon may exist for the target. */
+    fd = ac_openat2(dir, path, flags, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS);
+    if (fd >= 0 || (errno != EXDEV && errno != ELOOP))
         return fd;
     return ac_target_walk(t, dir, path, flags);
 }
@@ -4292,9 +4295,15 @@ static int ac_target_openat(struct ac_target_fs *t, int dir, const char *path,
  * working directory. */
 static int ac_target_open(struct ac_target_fs *t, const char *path, int flags)
 {
-    if (path[0] == '/')
-        return ac_openat2(t->rootfd, path, flags, RESOLVE_IN_ROOT);
-    return ac_target_openat(t, t->cwdfd, path, flags);
+    int fd;
+
+    if (path[0] != '/')
+        return ac_target_openat(t, t->cwdfd, path, flags);
+    fd = ac_openat2(t->rootfd, path, flags,
+                    RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS);
+    if (fd >= 0 || errno != ELOOP)
+        return fd;
+    return ac_target_walk(t, t->rootfd, path, flags);
 }
 
 /* 1 if a failed ac_target_open() means the loader can't open the path
@@ -4360,6 +4369,17 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
         close(pathfd);
         return;
     }
+    /* Stopping silently at the cap would let a process bury its layer
+     * behind AC_MAX_IMPLICIT_LAYERS decoy manifests in a directory scanned
+     * earlier (its own ~/.config comes first), so a full table makes the
+     * scan inconclusive instead (#171). Checked before the file is really
+     * opened, as its filesystem can make that slow. */
+    if (s->count >= AC_MAX_IMPLICIT_LAYERS) {
+        close(pathfd);
+        ac_implicit_scan_stop(s, "more implicit-layer manifests than "
+                                 "the scan can hold");
+        return;
+    }
     /* These count as regular files, but reading one can block for good and
      * take data from its real reader (/proc/kmsg, trace_pipe). The loader
      * may still read a manifest here, such as a process's cmdline. */
@@ -4375,17 +4395,6 @@ static void ac_scan_implicit_layer_file(struct ac_target_fs *t,
     close(pathfd);
     if (fd < 0) {
         ac_implicit_scan_incomplete(s, "a manifest could not be opened");
-        return;
-    }
-    /* Checked only once a real manifest file is in hand: stopping silently
-     * at the cap would let a process bury its layer behind
-     * AC_MAX_IMPLICIT_LAYERS decoy manifests in a directory scanned
-     * earlier (its own ~/.config comes first), so a full table makes the
-     * scan inconclusive instead (#171). */
-    if (s->count >= AC_MAX_IMPLICIT_LAYERS) {
-        close(fd);
-        ac_implicit_scan_stop(s, "more implicit-layer manifests than "
-                                 "the scan can hold");
         return;
     }
     {

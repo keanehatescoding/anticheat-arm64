@@ -485,8 +485,10 @@ the scan is inconclusive and still name the layers found up to that point.
 The limits cover all the directories together: once one is reached, the
 remaining directories are not searched. Paths are followed inside the
 process's own root, absolute symlinks included. Entries the loader can't
-open either, such as missing files and symlink loops, are skipped. The
-periodic check gives the inconclusive warning once per
+open either, such as missing files and symlink loops, are skipped. One that
+goes through a symlink in `/proc` (such as `/proc/self`) can lead somewhere
+else for the process than for the daemon, so it makes the scan inconclusive.
+The periodic check gives the inconclusive warning once per
 process, but still names each unrecognized layer it hasn't named before. If
 the scans were incomplete from the start, the first complete one names any
 layer they missed and then becomes the baseline. A partial scan can add a

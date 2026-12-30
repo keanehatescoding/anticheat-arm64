@@ -19,6 +19,8 @@
  *    inconclusive; one the loader can't open either is skipped.
  *  - absolute symlinks and ".." are followed inside the target's root,
  *    from a working directory of any depth.
+ *  - a path through a symlink in /proc is inconclusive even when it leads
+ *    nowhere for the daemon; dangling links and loops are still skipped.
  *  - a new layer seen by partial scans is logged once, even when the
  *    baseline is full, and not again by the next complete scan.
  *  - a search-path variable too long to read in full is inconclusive with
@@ -86,8 +88,45 @@ static int test_ioctl(int fd, unsigned long req, void *arg)
     return 0;
 }
 
+static void reap(pid_t pid)
+{
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+}
+
+/* The CLOEXEC pipe closes before the kernel has switched to the new image:
+ * /proc/<pid>/environ may still show our own environment, and then reads as
+ * empty until the new one is set up. Wait (up to 5 s) for `first`, the
+ * child's first variable. */
+static int wait_for_environ(pid_t pid, const char *first)
+{
+    size_t len = strlen(first) + 1;     /* with its NUL */
+    char path[64], *buf = malloc(len);
+    int tries, ok = 0;
+
+    if (!buf)
+        return -1;
+    snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
+    for (tries = 0; !ok && tries < 5000; tries++) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        size_t got = 0;
+        ssize_t n;
+
+        if (fd >= 0) {
+            while (got < len && (n = read(fd, buf + got, len - got)) > 0)
+                got += (size_t)n;
+            close(fd);
+        }
+        ok = got == len && memcmp(buf, first, len) == 0;
+        if (!ok)
+            usleep(1000);
+    }
+    free(buf);
+    return ok ? 0 : -1;
+}
+
 /* Fork+exec /bin/sleep with exactly `envp`. Returns the child pid once it
- * has exec'd (the CLOEXEC pipe closes on a successful exec), or -1. */
+ * has exec'd and its environment is readable, or -1. */
 static pid_t spawn_with_env(char *const envp[])
 {
     int pfd[2];
@@ -118,13 +157,11 @@ static pid_t spawn_with_env(char *const envp[])
         return -1;
     }
     close(pfd[0]);
+    if (wait_for_environ(pid, envp[0]) != 0) {
+        reap(pid);
+        return -1;
+    }
     return pid;
-}
-
-static void reap(pid_t pid)
-{
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);
 }
 
 static int mkdir_p(const char *path)
@@ -474,6 +511,32 @@ int main(void)
               "manifest overflow reports a reason");
     }
 
+    /* --- With the table full, the next manifest is not opened. --- */
+    {
+        struct ac_implicit_scan s = { .layers = layers,
+                                      .count = AC_MAX_IMPLICIT_LAYERS };
+        struct ac_target_fs t = { .pid = getpid(), .cwdfd = -1 };
+        char path[PATH_MAX + 16], ev[512];
+        int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+
+        snprintf(path, sizeof(path), "%s/evil.json", evil);
+        t.rootfd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        CHECK(t.rootfd >= 0 && ino >= 0 &&
+              inotify_add_watch(ino, path, IN_OPEN) >= 0,
+              "full-table fixture");
+        g_implicit_scan_why = "";
+        ac_scan_implicit_layer_file(&t, -1, path, &s);
+        CHECK(s.stop && s.count == AC_MAX_IMPLICIT_LAYERS &&
+              strstr(g_implicit_scan_why, "manifests") != NULL,
+              "a manifest past a full table stops the scan");
+        CHECK(read(ino, ev, sizeof(ev)) < 0 && errno == EAGAIN,
+              "without being opened");
+        if (ino >= 0)
+            close(ino);
+        if (t.rootfd >= 0)
+            close(t.rootfd);
+    }
+
     /* --- What was found before an overflow is still returned. --- */
     snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s",
              evil, many);
@@ -678,6 +741,34 @@ int main(void)
         /* A magic link can't be followed from here: not clean. */
         s = scan_in_root("/", "/proc/self/cwd", layers);
         CHECK(s.incomplete, "a /proc magic link is inconclusive, not clean");
+
+        /* /proc/self is whoever looks: the target may have a descriptor
+         * that the daemon doesn't, so "missing" is only our answer. */
+        snprintf(path, sizeof(path), "%s/viaproc", tmpdir);
+        CHECK(symlink("/proc/self/fd/1000000/layers", path) == 0,
+              "link through /proc/self");
+        s = scan_in_root("/", path, layers);
+        CHECK(s.incomplete, "an absolute entry through a symlink to "
+                            "/proc/self is inconclusive, not missing");
+        s = scan_from("/", tmpdir, "viaproc", layers);
+        CHECK(s.incomplete, "so is a relative one");
+        s = scan_in_root("/", "/proc/self/fd/1000000/layers", layers);
+        CHECK(s.incomplete, "so is one that names /proc/self itself");
+        s = scan_from("/", "/proc", "self/fd/1000000/layers", layers);
+        CHECK(s.incomplete, "so is one from a working directory in /proc");
+        s = scan_in_root("/", "/proc/ac171-missing/layers", layers);
+        CHECK(!s.incomplete && s.count == 0,
+              "a path missing from /proc for everyone is skipped");
+        CHECK(unlink(path) == 0 &&
+              symlink("/ac171-missing/layers", path) == 0, "dangling link");
+        s = scan_in_root("/", path, layers);
+        CHECK(!s.incomplete && s.count == 0,
+              "an absolute entry that is a dangling symlink is skipped");
+        snprintf(path, sizeof(path), "%s/spin2", root);
+        CHECK(symlink("/spin2", path) == 0, "absolute looping link");
+        s = scan_in_root(root, "/spin2/layers", layers);
+        CHECK(!s.incomplete && s.count == 0,
+              "so is an absolute entry through a symlink loop");
 
         /* The same from a working directory inside that root. */
         snprintf(dir, sizeof(dir), "%s/links", root);
