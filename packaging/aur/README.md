@@ -60,8 +60,9 @@ above builds.
 `scripts/packaging-smoke.sh arch` builds, lints, installs, exercises and
 removes these packages in a throwaway container (the command is at the top
 of the script). `.github/workflows/packaging.yml` runs it on every pull
-request. DKMS really builds and signs the module there, against Arch
-Linux ARM's `linux-aarch64-headers`.
+request. DKMS really builds the module there, against Arch Linux ARM's
+`linux-aarch64-headers`. It isn't signed: that kernel is built without module
+signing.
 
 Not covered, because a container can't: loading the module, enrolling a
 key in real Secure Boot firmware (a stand-in `mokutil` checks when it is

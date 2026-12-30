@@ -8,8 +8,8 @@
 #   docker run --rm -v "$PWD:/src:ro" menci/archlinuxarm:base-devel /src/scripts/packaging-smoke.sh arch
 #
 # It builds from the working tree, uncommitted changes included. DKMS
-# really builds and signs the module, against the distribution's own kernel
-# headers, so the container has to be an ARM64 one. (The Arch image is a
+# really builds the module, and signs it if the kernel supports that, against
+# the distribution's own kernel headers, so the container has to be an ARM64 one. (The Arch image is a
 # third-party one: Arch Linux ARM has no official image.) Not covered, because a container can't: loading the module, real
 # Secure Boot enrollment, and running the service under systemd.
 set -euo pipefail
@@ -292,9 +292,18 @@ module_built || { cat /var/lib/dkms/anticheat/"$VERSION"/{build,*/*/log}/make.lo
 echo "ok: module built and installed for $KVER"
 expect "module is not reported as deferred" \
     sh -c "! grep -q 'module build deferred' '$WORK/reinstall.log'"
-expect "signing key was created" test -s "$CERT"
 ko="$(find "/lib/modules/$KVER" -name 'anticheat.ko*' | head -1)"
-expect "module is signed" test -n "$(modinfo -F signer "$ko")"
+if grep -q '^CONFIG_MODULE_SIG=y' "/lib/modules/$KVER/build/.config"; then
+    expect "signing key was created" test -s "$CERT"
+    expect "module is signed" test -n "$(modinfo -F signer "$ko")"
+else
+    # Arch Linux ARM's kernel
+    echo "this kernel has no module signing, so DKMS does not sign"
+    expect "module is unsigned" test -z "$(modinfo -F signer "$ko")"
+    expect "no signing key was created" test ! -e "$CERT"
+    # A stand-in, for the enrollment checks below.
+    touch "$CERT"
+fi
 
 step "Secure Boot enrollment"
 check_mok
