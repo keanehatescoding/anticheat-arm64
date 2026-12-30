@@ -8,10 +8,11 @@
 #   docker run --rm -v "$PWD:/src:ro" menci/archlinuxarm:base-devel /src/scripts/packaging-smoke.sh arch
 #
 # It builds from the working tree, uncommitted changes included. DKMS
-# really builds the module, and signs it if the kernel supports that, against
-# the distribution's own kernel headers, so the container has to be an ARM64 one. (The Arch image is a
-# third-party one: Arch Linux ARM has no official image.) Not covered, because a container can't: loading the module, real
-# Secure Boot enrollment, and running the service under systemd.
+# really builds the module against the distribution's own kernel headers, and
+# signs it if that kernel supports it, so the container has to be an ARM64
+# one. (The Arch image is a third-party one: Arch Linux ARM has no official
+# image.) Not covered, because a container can't: loading the module, real
+# Secure Boot enrollment, and running the services under systemd.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
