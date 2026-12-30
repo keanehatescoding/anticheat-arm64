@@ -89,8 +89,38 @@ static void logged_line(size_t len, int cut, char *out, size_t outlen)
         fclose(tmp);
 }
 
+static void reap(pid_t pid)
+{
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+}
+
+/* The CLOEXEC pipe closes before the kernel has set up the new image's
+ * environment, and until then /proc/<pid>/environ reads as empty. Wait (up
+ * to 5 s) for the first byte. */
+static int wait_for_environ(pid_t pid)
+{
+    char path[64], c;
+    int tries;
+
+    snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
+    for (tries = 0; tries < 5000; tries++) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        ssize_t n = -1;
+
+        if (fd >= 0) {
+            n = read(fd, &c, 1);
+            close(fd);
+        }
+        if (n == 1)
+            return 0;
+        usleep(1000);
+    }
+    return -1;
+}
+
 /* Fork+exec /bin/sleep with exactly `envp`. Returns the child pid once it
- * has exec'd (the CLOEXEC pipe closes on a successful exec), or -1. */
+ * has exec'd and its environment is readable, or -1. */
 static pid_t spawn_with_env(char *const envp[])
 {
     int pfd[2];
@@ -125,13 +155,11 @@ static pid_t spawn_with_env(char *const envp[])
         return -1;
     }
     close(pfd[0]);
+    if (wait_for_environ(pid) != 0) {
+        reap(pid);
+        return -1;
+    }
     return pid;
-}
-
-static void reap(pid_t pid)
-{
-    kill(pid, SIGKILL);
-    waitpid(pid, NULL, 0);
 }
 
 int main(void)
@@ -144,7 +172,8 @@ int main(void)
     struct ac_environ_query q[2];
     char val[512];
     pid_t pid;
-    int i, rc, incomplete;
+    enum ac_value_cut cut;
+    int i, rc;
 
     for (i = 0; i < PAD_STRS; i++) {
         pads[i] = make_pad(i);
@@ -164,11 +193,11 @@ int main(void)
     pid = spawn_with_env(big_env);
     CHECK(pid > 0, "spawned a child with an oversized environment");
     if (pid > 0) {
-        rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+        rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
         CHECK(rc == 1, "truncated environ: LD_PRELOAD hit is still reported");
         CHECK(rc == 1 && strcmp(val, "/nonexistent/ac-test-evil.so") == 0,
               "truncated environ: LD_PRELOAD value is intact");
-        CHECK(rc == 1 && !incomplete,
+        CHECK(rc == 1 && cut == AC_CUT_NONE,
               "truncated environ: a value read in full is not flagged");
 
         memset(q, 0, sizeof(q));
@@ -183,6 +212,8 @@ int main(void)
               "truncated environ: matched VK var is filled in");
         CHECK(!q[1].found,
               "truncated environ: unmatched VK var is not reported");
+        CHECK(check_vk_layer_env(pid) == 1,
+              "truncated environ: scan --check-vklayers reports the hit");
         reap(pid);
     }
 
@@ -195,10 +226,12 @@ int main(void)
     CHECK(pid > 0, "spawned a child with an oversized hit-free environment");
     if (pid > 0) {
         errno = 0;
-        rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+        rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
         CHECK(rc == -1 && errno == EMSGSIZE,
               "truncated environ without LD_PRELOAD is inconclusive, "
               "not \"not set\"");
+        CHECK(check_vk_layer_env(pid) == -1,
+              "truncated environ without VK vars: scan is inconclusive");
         reap(pid);
     }
 
@@ -237,11 +270,11 @@ int main(void)
         pid = spawn_with_env(cut_env);
         CHECK(pid > 0, "spawned a child whose LD_PRELOAD straddles the read limit");
         if (pid > 0) {
-            incomplete = 0;
-            rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+            cut = AC_CUT_NONE;
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
             CHECK(rc == 1 && strcmp(val, expect + strlen("LD_PRELOAD=")) == 0,
                   "cut LD_PRELOAD: the prefix that was read is returned");
-            CHECK(rc == 1 && incomplete,
+            CHECK(rc == 1 && cut == AC_CUT_READ,
                   "cut LD_PRELOAD: value is flagged as incomplete");
             reap(pid);
         }
@@ -252,9 +285,9 @@ int main(void)
         CHECK(pid > 0 && strlen(cut_env[3]) == CUT_AT,
               "spawned a child whose LD_PRELOAD ends at the read limit");
         if (pid > 0) {
-            incomplete = 1;
-            rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
-            CHECK(rc == 1 && strcmp(val, "/ac-test.") == 0 && !incomplete,
+            cut = AC_CUT_READ;
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
+            CHECK(rc == 1 && strcmp(val, "/ac-test.") == 0 && cut == AC_CUT_NONE,
                   "LD_PRELOAD ending at the limit is complete, not flagged");
             memset(q, 0, sizeof(q));
             q[0].name = "LD_PRELOAD";
@@ -270,9 +303,9 @@ int main(void)
         pid = spawn_with_env(cut_env);
         CHECK(pid > 0, "spawned a child whose LD_PRELOAD is one byte over");
         if (pid > 0) {
-            incomplete = 0;
-            rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
-            CHECK(rc == 1 && strcmp(val, "/ac-test.") == 0 && incomplete,
+            cut = AC_CUT_NONE;
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
+            CHECK(rc == 1 && strcmp(val, "/ac-test.") == 0 && cut == AC_CUT_READ,
                   "LD_PRELOAD one byte over the limit is flagged");
             reap(pid);
         }
@@ -296,14 +329,32 @@ int main(void)
               "log: a short complete value is logged whole, unmarked");
     }
 
+    /* --- A complete read of a value longer than the value buffer. --- */
+    {
+        char longval[AC_ENVIRON_VAL_LEN + 64];
+        char *long_env[] = { longval, NULL };
+
+        memset(longval, 'z', sizeof(longval));
+        memcpy(longval, "LD_PRELOAD=", 11);
+        longval[sizeof(longval) - 1] = '\0';
+        pid = spawn_with_env(long_env);
+        CHECK(pid > 0, "spawned a child with a long LD_PRELOAD");
+        if (pid > 0) {
+            rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
+            CHECK(rc == 1 && cut == AC_CUT_LENGTH,
+                  "small environ: value longer than the buffer is flagged");
+            reap(pid);
+        }
+    }
+
     /* --- Small environment: clean read. --- */
     pid = spawn_with_env(small_env);
     CHECK(pid > 0, "spawned a child with a small environment");
     if (pid > 0) {
-        rc = ac_read_ld_preload(pid, val, sizeof(val), &incomplete);
+        rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
         CHECK(rc == 1 && strcmp(val, "/nonexistent/ac-test-small.so") == 0,
               "small environ: LD_PRELOAD found");
-        CHECK(rc == 1 && !incomplete,
+        CHECK(rc == 1 && cut == AC_CUT_NONE,
               "small environ: complete value is not flagged");
 
         memset(q, 0, sizeof(q));
