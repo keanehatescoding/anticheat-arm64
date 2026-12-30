@@ -1,0 +1,12 @@
+# Findings that are intentional. Anything else rpmlint reports as an error
+# fails scripts/packaging-smoke.sh.
+
+# Technical terms, not typos
+addFilter("spelling-error")
+# The server's bearer keys
+addFilter("hypranticheat-server.noarch: E: non-standard-dir-perm /etc/anticheat 750")
+addFilter("hypranticheat-server.noarch: E: non-readable /etc/anticheat/ac_server.env 600")
+# Module source for DKMS to build, so no binaries. Not noarch: it only
+# supports ARM64.
+addFilter("hypranticheat-dkms.aarch64: E: no-binary")
+addFilter("hypranticheat-dkms.aarch64: W: (devel-file-in-non-devel-package|only-non-binary-in-usr-lib)")

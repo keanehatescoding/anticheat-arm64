@@ -46,7 +46,8 @@ the same protocol" case this guards against), independent of whatever
    Bump `AC_IOCTL_VERSION` in `src/anticheat.h` too, but only if this
    release actually changes the ioctl struct layout.
    In the same commit, also move the in-repo packaging to the new version:
-   `pkgver` in `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` (plus
+   `pkgver` in `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` (with
+   `pkgrel` back to 1, plus
    the version in `.SRCINFO`'s `source =` line), the top entry of
    `packaging/debian/changelog`, and `Version:` plus a `%changelog` entry
    in `packaging/fedora/hypranticheat.spec` (the commands are listed under
