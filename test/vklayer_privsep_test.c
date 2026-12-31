@@ -212,8 +212,8 @@ static int exchange_one(int sock, const char *json,
 static void test_blocked_worker_status(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
-        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\","
+        "\"disable_environment\":{\"DISABLE_MOCK\":\"1\"}}}";
     char status[8192];
     char self_status[8192];
     unsigned long long v = 1, baseline_filters = 0;
@@ -1216,7 +1216,8 @@ static int make_layers(int from, int to)
         f = fopen(path, "w");
         if (!f)
             return -1;
-        fprintf(f, "{\"name\":\"VK_LAYER_T%d\",\"library_path\":\"/t.so\"%s}",
+        fprintf(f, "{\"layer\":{\"name\":\"VK_LAYER_T%d\","
+                   "\"library_path\":\"/t.so\"%s}}",
                 i, i == 0 ? ",\"disable_environment\":{\"AC_T_OFF\":\"1\"}"
                           : "");
         if (fclose(f) != 0)
