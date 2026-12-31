@@ -463,6 +463,27 @@ only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
 the same directory don't crash or hang the check, they're just skipped.
 
+**They are parsed in a separate process that has no privileges.** The
+target chooses what is in a manifest, so the daemon only finds and reads the
+files. The parsing happens in a short-lived copy of the daemon that runs as
+uid 65534 (`nobody`) with no capabilities, no environment and no open file
+but its socket, and with a seccomp filter that allows three system calls:
+receive, write and exit. It ends itself after a second, handles up to 64
+manifests, and returns only fixed-size strings, which the daemon checks. A
+manifest that breaks the parser makes that scan inconclusive.
+`AC_PRIVSEP` in the daemon's environment controls this:
+
+| `AC_PRIVSEP` | |
+|---|---|
+| `auto` (default) | Use the separate process. If it doesn't work on this system when first tried, log a warning and parse in the daemon itself. Once it has worked, later failures never cause that. |
+| `required` | Never parse in the daemon itself: without the separate process, the check is inconclusive. |
+| `off` | Always parse in the daemon itself. |
+
+The daemon logs which one applies when it starts, and
+`scan --check-implicit-layers` prints it. The other parsers of data from the
+target (ELF symbols, `environ`) still run in the daemon.
+`test/privsep_test.sh` checks the restrictions as real root.
+
 **A small, explicitly non-exhaustive allowlist** of common legitimate
 overlay/vendor layer name prefixes (MangoHud, `vkBasalt`, RenderDoc,
 LatencyFleX, Steam's overlay and Fossilize layers, and the GPU-vendor/Khronos
@@ -1146,7 +1167,7 @@ useful bug report.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs two jobs on every push / PR:
+`.github/workflows/ci.yml` runs three jobs on every push / PR:
 
 1. **Userspace**: `make ci` rebuilds the daemon and mock with
    `-Wall -Wextra -Werror` (zero warnings required) and runs the full mock
@@ -1156,7 +1177,9 @@ and no root. A separate CI step (not part of `make ci` itself) then runs a
 `test/ioctl_fuzz` dry run against the mock
 (`IOCTL_FUZZ_SAFE_POINTERS_ONLY=1` — see "ioctl fuzzing" above for why), and
 another checks the shell scripts with `shellcheck`.
-2. **Kernel module**: fetches a pinned linux-6.12 LTS source tree, prepares
+2. **Restricted parser process**: builds the daemon with the runner's own
+   compiler and runs `test/privsep_test.sh` as root, on arm64 and on x86-64.
+3. **Kernel module**: fetches a pinned linux-6.12 LTS source tree, prepares
    it (`defconfig` + `scripts` + `modules_prepare`), and builds `anticheat.ko`
    against it. Because a prepared tree has no `Module.symvers`, CI synthesizes
    one from the object's undefined symbols (`KBUILD_EXTRA_SYMBOLS`) so the
@@ -1314,6 +1337,10 @@ test.sh                  end-to-end live test (root)
 diag.sh                  root diagnostics (dmesg, discovery, module walk)
 test/mock_anticheat.c    LD_PRELOAD mock of /dev/anticheat (no-root tests)
 test/mock_test.sh        mock test suite: `make test-mock`
+test/privsep_test.sh     restricted manifest parser process with real
+                         privileges (root, no module); runs
+                         test/vklayer_privsep_test.c: `make
+                         vklayer-privsep-test daemon mock` first
 test/compat_ioctl_layout_test.c  AArch32 layout of AC_IOCTL_SCAN_GET + compat conversion: `make compat-ioctl-layout-test`
 test/priv_drop_test.c    live test: proves ac_ioctl() rechecks CAP_SYS_ADMIN
                          (root, real module -- run via test.sh)
@@ -1345,6 +1372,7 @@ src/anticheat.h          shared ioctl ABI
 src/anticheat_module.c   the kernel module
 src/anticheat_daemon.c   userspace daemon + CLI
 src/sha256.{c,h}         SHA-256 for integrity baselines
+src/ac_worker.{c,h}      restricted process that parses untrusted data
 server/ac_server.py      ban-pipeline server: report ingestion + ban lookup
 server/ac_server.service systemd unit for ac_server.py (see "Deployment" above)
 server/test_server.sh    server test suite (no root): `./server/test_server.sh`
