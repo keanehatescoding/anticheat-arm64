@@ -18,7 +18,7 @@ set -euo pipefail
 MODULE_PATHS=(
     src/anticheat_module.c src/anticheat.h src/sha256.c src/sha256.h
     test/ioctl_fuzz.c test/ptracer_nominate_test.c
-    scripts/kasan_boot_test.sh scripts/test-local.sh
+    scripts/kasan_boot_test.sh scripts/fetch-kernel-source.sh scripts/test-local.sh
 )
 ZERO=0000000000000000000000000000000000000000
 
