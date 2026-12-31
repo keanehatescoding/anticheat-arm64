@@ -800,7 +800,8 @@ it won't create one. Run the `sqlite3` line as the `anticheat` user (or
 root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
-while it runs.
+while it runs. In a crontab, write the date as
+`$(date +\%F)`: cron ends the command at a `%` without a backslash.
 
 `server/test_server.sh` exercises the full server (report → review → ban
 → query → unban → query) with no root and no kernel module, and CI runs
