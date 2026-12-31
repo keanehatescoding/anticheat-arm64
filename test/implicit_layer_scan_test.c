@@ -491,9 +491,16 @@ static void test_disable_variable(void)
     /* The loader's whitespace includes bytes that isspace() doesn't. */
     static const char ctrl[] = "{\"layer\"\001:\002{" T_LAYER ","
         "\"disable_environment\"\003:{\"OFF\"\004:\"1\"}}}";
+    /* The same around the fields of a manifest that isn't plain. */
+    static const char ctrl_odd[] = "{\"layer\":{\"name\"\001:\002\"VK_LAYER_T\","
+        "\"library_path\"\003:\004\"/t.so\"," T_DIS("X\\u0041") "}}";
     found = ac_parse_layer_manifest(ctrl, sizeof(ctrl) - 1, &l);
     CHECK(found && strcmp(l.disable_env, "OFF") == 0,
           "disable variable honoured: control characters between tokens");
+    found = ac_parse_layer_manifest(ctrl_odd, sizeof(ctrl_odd) - 1, &l);
+    CHECK(found && strcmp(l.name, "VK_LAYER_T") == 0 &&
+          strcmp(l.library_path, "/t.so") == 0 && !l.disable_env[0],
+          "control characters don't hide the layer of an unusual manifest");
     n = (size_t)snprintf(nul, sizeof(nul), "{\"layer\":{" T_LAYER ","
                          T_DIS("SET") "}} ");
     nul[n - 1] = '\0';
