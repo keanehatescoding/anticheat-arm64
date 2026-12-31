@@ -28,4 +28,5 @@ pkgname = hypranticheat-server
 	pkgdesc = Ban-pipeline report server for a kernel-mode anticheat
 	arch = any
 	depends = python
+	depends = sqlite
 	backup = etc/anticheat/ac_server.env
