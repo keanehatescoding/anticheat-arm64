@@ -278,6 +278,7 @@ static struct ac_implicit_scan scan_in_root(const char *root, const char *dir,
         s.incomplete = s.stop = 1;
     else
         ac_scan_implicit_layer_dir(&t, dir, &s);
+    ac_implicit_scan_flush(&s);
     if (t.rootfd >= 0)
         close(t.rootfd);
     return s;
@@ -324,6 +325,7 @@ static struct ac_implicit_scan scan_from(const char *root, const char *cwd,
         s.incomplete = s.stop = 1;
     else
         ac_scan_implicit_layer_dir(&t, path, &s);
+    ac_implicit_scan_flush(&s);
     if (t.rootfd >= 0)
         close(t.rootfd);
     if (t.cwdfd >= 0)
@@ -420,6 +422,9 @@ int main(void)
     size_t off;
     int i, n;
 
+    /* Parse here, not in a restricted process: that would be this test
+     * binary again. test/vklayer_privsep_test.c covers it. */
+    setenv("AC_PRIVSEP", "off", 1);
     snprintf(tmpdir, sizeof(tmpdir), "%s/ac_ilscan_XXXXXX",
              base && base[0] ? base : "/tmp");
     if (!mkdtemp(tmpdir)) {
@@ -866,6 +871,7 @@ int main(void)
         CHECK(t.rootfd >= 0 && dirfd >= 0 && rename(dir, moved) == 0,
               "rename the open search directory");
         ac_scan_implicit_layer_file(&t, dirfd, "up.json", &s);
+        ac_implicit_scan_flush(&s);
         CHECK(!s.incomplete && has_layer(layers, (int)s.count,
                                          "VK_LAYER_AC_TEST_EVIL"),
               "a manifest symlink that leaves a renamed directory is "
