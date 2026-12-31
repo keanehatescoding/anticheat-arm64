@@ -132,20 +132,8 @@ if [ -f "$KDIR/.ac_extracted" ]; then
     echo "== reusing cached linux-$KVER at $KDIR =="
 else
 echo "== fetching linux-$KVER =="
-# Download to a file with retries rather than piping straight into tar:
-# a real HTTP/2 PROTOCOL_ERROR from cdn.kernel.org has been observed
-# mid-transfer in practice, and curl's default retry logic doesn't cover
-# it (only clear-cut connect/timeout failures). Piping a retried request
-# into a live pipe is also a correctness risk on its own -- a retry
-# re-emits the full file from byte 0, landing after whatever partial
-# bytes the failed first attempt already wrote, corrupting the archive
-# instead of just failing loudly.
-curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
-    -o "$WORKDIR/linux-$KVER.tar.xz" \
-    "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
 rm -rf "$KDIR"
-tar -xJf "$WORKDIR/linux-$KVER.tar.xz" -C "$(dirname "$KDIR")"
-rm -f "$WORKDIR/linux-$KVER.tar.xz"
+./scripts/fetch-kernel-source.sh "$KVER" "$(dirname "$KDIR")"
 touch "$KDIR/.ac_extracted"
 fi
 

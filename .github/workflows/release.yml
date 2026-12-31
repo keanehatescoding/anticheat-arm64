@@ -105,16 +105,7 @@ jobs:
 
       - name: Fetch and prepare kernel headers (6.12 LTS, arm64)
         run: |
-          # See ci.yml's own module job for why this downloads to a file
-          # with retries rather than piping straight into tar (a real
-          # HTTP/2 PROTOCOL_ERROR from cdn.kernel.org observed in
-          # practice, and piping a retried request risks corrupting the
-          # archive rather than just failing loudly).
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
-            -o linux-6.12.tar.xz \
-            https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-          tar -xJf linux-6.12.tar.xz
-          rm -f linux-6.12.tar.xz
+          ./scripts/fetch-kernel-source.sh 6.12 .
           make -C linux-6.12 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           ./linux-6.12/scripts/config --file linux-6.12/.config \
             --enable MODULE_SIG \
@@ -193,7 +184,7 @@ jobs:
       - name: Create the release
         # Same reasoning as the pin above -- verified against the real
         # v2 tag.
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: release/*
           generate_release_notes: true
