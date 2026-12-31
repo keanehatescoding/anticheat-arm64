@@ -252,6 +252,17 @@ expect "no headers for the running kernel yet" \
 expect "DKMS build was deferred" grep -q "module build deferred" "$WORK/install.log"
 expect "module is registered with DKMS" \
     grep -q anticheat <(dkms status -m anticheat -v "$VERSION")
+# A stand-in dkms whose module is built but can't be installed.
+mkdir "$WORK/fakebin"
+cat > "$WORK/fakebin/dkms" <<SH
+#!/bin/sh
+[ "\$1" = status ] && { echo "anticheat/$VERSION, $(uname -r), $(uname -m): built"; exit 0; }
+exit 6
+SH
+chmod 755 "$WORK/fakebin/dkms"
+rc=0
+PATH="$WORK/fakebin:$PATH" "$HELPER" install "$VERSION" >"$WORK/built.log" 2>&1 || rc=$?
+expect "failing to install a built module is an error, not a deferral" test "$rc" -eq 6
 expect "daemon runs" anticheat --help >/dev/null
 expect_mode /usr/bin/anticheat "755 root:root"
 expect_mode /var/lib/anticheat/mok "700 root:root"
@@ -262,6 +273,14 @@ if grep anticheat.service "$WORK/verify"; then fail "systemd-analyze verify"; fi
 echo "ok: systemd accepts the daemon's unit"
 expect "daemon is not enabled" test ! -e \
     /etc/systemd/system/multi-user.target.wants/anticheat.service
+
+if [ "$DISTRO" = debian ]; then
+    info=/var/lib/dpkg/info/hypranticheat-server
+    expect "a running server is restarted on upgrade" \
+        grep -q '_dh_action=restart' "$info.postinst"
+    expect "the server is stopped on removal" \
+        grep -q "deb-systemd-invoke stop 'ac_server.service'" "$info.prerm"
+fi
 
 step "Report server"
 check_server
@@ -294,13 +313,16 @@ echo "ok: module built and installed for $KVER"
 expect "module is not reported as deferred" \
     sh -c "! grep -q 'module build deferred' '$WORK/reinstall.log'"
 ko="$(find "/lib/modules/$KVER" -name 'anticheat.ko*' | head -1)"
+expect "module file is installed" test -n "$ko"
+# On its own line so that a failing modinfo doesn't look like "unsigned".
+signer="$(modinfo -F signer "$ko")"
 if grep -q '^CONFIG_MODULE_SIG=y' "/lib/modules/$KVER/build/.config"; then
     expect "signing key was created" test -s "$CERT"
-    expect "module is signed" test -n "$(modinfo -F signer "$ko")"
+    expect "module is signed" test -n "$signer"
 else
     # Arch Linux ARM's kernel
     echo "this kernel has no module signing, so DKMS does not sign"
-    expect "module is unsigned" test -z "$(modinfo -F signer "$ko")"
+    expect "module is unsigned" test -z "$signer"
     expect "no signing key was created" test ! -e "$CERT"
     # A stand-in, for the enrollment checks below.
     touch "$CERT"
