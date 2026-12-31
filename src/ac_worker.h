@@ -66,7 +66,8 @@ extern pid_t g_ac_worker_stale_pids[AC_WORKER_MAX_STALE];
  * call ac_worker_reap(pid).  Returns 0, or -1 with errno set (EAGAIN
  * when no stale-reap slot is free). */
 int ac_worker_spawn(const char *worker_cmd, int *sock_out, pid_t *pid_out);
-/* Bounded reap (250 ms); a stuck worker is tracked as stale. */
+/* Bounded reap: a worker still there after 250 ms is killed, and tracked as
+ * stale if it is not gone 250 ms after that. */
 void ac_worker_reap(pid_t pid);
 void ac_worker_reap_stale(void);
 int ac_worker_stale_slot_free(void);

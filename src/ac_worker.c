@@ -348,8 +348,9 @@ _Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd)
         ac_worker_harden_fail();
 
     /* RLIMIT_CPU sends SIGKILL at its hard bound; alarm() independently
-     * arms SIGALRM.  Both alarm state and RLIMIT survive execve.  The
-     * parent closes + reaps, and never needs CAP_KILL. */
+     * arms SIGALRM.  Both alarm state and RLIMIT survive execve.
+     * Neither ends a worker that another process of its uid has stopped;
+     * ac_worker_reap() kills that one. */
     no_core.rlim_cur = 0;
     no_core.rlim_max = 0;
     if (setrlimit(RLIMIT_CORE, &no_core) < 0)
@@ -610,13 +611,20 @@ fail:
     return -1;
 }
 
-/* Bounded reap shared by both exchanges: closing the socket also
- * disarms a worker waiting for input; a stuck worker is tracked in
- * the stale table rather than blocking the scan. */
+/* Bounded reap: closing the socket already ends a worker waiting for
+ * input.  One that is still there after the first wait is killed: its own
+ * limits can't end it while it is stopped, and any process of its uid can
+ * stop it.  Enough of those would fill the stale table, and no worker could
+ * start.  The pid can't have been reused, as it hasn't been reaped.  Only a
+ * worker that outlasts that too (it is stuck in the kernel, or we may not
+ * signal it) is tracked in the stale table rather than blocking the scan. */
 void ac_worker_reap(pid_t pid)
 {
-    if (pid > 0 &&
-        ac_worker_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
+    if (pid <= 0 ||
+        ac_worker_waitpid(pid, 250) == 0 || errno != ETIMEDOUT)
+        return;
+    (void)kill(pid, SIGKILL);
+    if (ac_worker_waitpid(pid, 250) < 0 && errno == ETIMEDOUT)
         ac_worker_abandon(pid);
 }
 
