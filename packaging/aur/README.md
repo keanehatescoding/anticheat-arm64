@@ -37,14 +37,15 @@ the real checksum in this working copy *after* the tag (the tagged
 commit cannot contain its own tarball's checksum); `make ci`'s
 `ci-aur-check` enforces that once the tag is visible. To test
 mechanically before a real tag exists: build a local tarball with the
-same layout GitHub's archive produces —
+same layout GitHub's archive produces,
+from the root of the repository —
 
 ```sh
 git archive --format=tar --prefix=anticheat-arm64-<pkgver>/ HEAD \
     | gzip > hypranticheat-<pkgver>.tar.gz
 ```
 
-— point `source=` at it with a `file://` URL, run `updpkgsums` (computes
+— point `source=` at it with a `file://` URL (the tarball's absolute path), run `updpkgsums` (computes
 a real checksum against the local file, same as it will against the real
 release tarball), build, and revert both `source=`/`sha256sums` before
 committing — do not commit anything pointing anywhere other than the
