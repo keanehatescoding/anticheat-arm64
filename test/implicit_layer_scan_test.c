@@ -25,6 +25,8 @@
  *    baseline is full, and not again by the next complete scan.
  *  - a search-path variable too long to read in full is inconclusive with
  *    a reason.
+ *  - a manifest can't make us look up another disable variable than the
+ *    loader does, which would hide its layer.
  *  - XDG variables are split and joined as the loader does it: a .json
  *    entry is a manifest, and a path that gets too long is not cut short.
  *
@@ -411,6 +413,101 @@ static int partial_log_lines(const struct ac_prot_item *item,
     return lines;
 }
 
+#define T_NAME    "\"name\":\"VK_LAYER_T\""
+#define T_LIB     "\"library_path\":\"/t.so\""
+#define T_LAYER   T_NAME "," T_LIB
+#define T_DIS(v)  "\"disable_environment\":{\"" v "\":\"1\"}"
+#define T_K50     "KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKK"
+#define T_K255    T_K50 T_K50 T_K50 T_K50 T_K50 "KKKKK"
+
+/* `honoured` is the variable that counts; NULL for none, so that the layer is
+ * always reported. A plain text search finds one in every case. */
+static void test_disable_variable(void)
+{
+    static const struct {
+        const char *what, *json, *honoured;
+    } t[] = {
+        { "a plain one", "{\"layer\":{" T_LAYER "," T_DIS("OFF") "}}", "OFF" },
+        { "one before the name", "{\"layer\":{" T_DIS("OFF") "," T_LAYER "}}",
+          "OFF" },
+        { "one in a \"layers\" array", "{\"file_format_version\":\"1.1.2\","
+          "\"layers\" : [ {" T_LAYER " , " T_DIS("OFF") " } ] }", "OFF" },
+        { "one among other fields", "{\"file_format_version\":\"1.0.0\","
+          "\"layer\":{\"description\":\"a \\\"b\\\" {[\",\"functions\":{"
+          "\"name\":\"x\"},\"instance_extensions\":[{\"name\":\"y\"}]," T_LAYER
+          ",\"enable_environment\":{\"ON\":\"1\"}," T_DIS("OFF") "}}", "OFF" },
+        { "255 bytes", "{\"layer\":{" T_LAYER "," T_DIS(T_K255) "}}", T_K255 },
+        { "the first of two variables", "{\"layer\":{" T_LAYER ","
+          "\"disable_environment\":{\"OFF\":\"1\",\"B\":\"1\"}}}", "OFF" },
+        { "anything after the end is ignored", "{\"layer\":{" T_LAYER ","
+          T_DIS("OFF") "}}{" T_DIS("SET") "}", "OFF" },
+
+        { "256 bytes", "{\"layer\":{" T_LAYER "," T_DIS(T_K255 "K") "}}", NULL },
+        { "an escape", "{\"layer\":{" T_LAYER "," T_DIS("X\\u0041") "}}", NULL },
+        { "an escaped member name", "{\"layer\":{" T_LAYER ","
+          "\"disable\\u005fenvironment\":{\"OFF\":\"1\"}," T_DIS("SET") "}}",
+          NULL },
+        { "one in an object before the layer", "{\"x\":{" T_DIS("SET") "},"
+          "\"layer\":{" T_LAYER "," T_DIS("OFF") "}}", NULL },
+        { "one in an object after the layer", "{\"layer\":{" T_LAYER "},"
+          "\"x\":{" T_DIS("SET") "}}", NULL },
+        { "one deeper in the layer", "{\"layer\":{\"x\":{" T_DIS("SET") "},"
+          T_LAYER "}}", NULL },
+        { "one outside the layer", "{" T_DIS("SET") ",\"layer\":{" T_LAYER "}}",
+          NULL },
+        { "one after an escaped quote", "{\"layer\":{\"q\\\""
+          "disable_environment\":{\"SET\":\"1\"}," T_LAYER "}}", NULL },
+        { "a repeated one", "{\"layer\":{" T_LAYER "," T_DIS("OFF") ","
+          T_DIS("SET") "}}", NULL },
+        { "one repeated in another case", "{\"layer\":{" T_LAYER ","
+          "\"Disable_Environment\":{\"OFF\":\"1\"}," T_DIS("SET") "}}", NULL },
+        { "a second layer in the array", "{\"layers\":[{" T_LAYER "},{"
+          T_LAYER "," T_DIS("SET") "}]}", NULL },
+        { "a repeated \"layer\"", "{\"layer\":{" T_LAYER "},\"layer\":{"
+          T_DIS("SET") "}}", NULL },
+        { "\"layers\" that is an object", "{\"layers\":{\"a\":{" T_LAYER ","
+          T_DIS("SET") "}}}", NULL },
+        { "both \"layer\" and \"layers\"", "{\"layer\":{" T_LAYER ","
+          T_DIS("SET") "},\"layers\":[]}", NULL },
+        { "a repeated name", "{\"layer\":{" T_NAME "," T_LAYER ","
+          T_DIS("SET") "}}", NULL },
+        { "a name with an escape", "{\"layer\":{\"name\":\"A\\u0042\"," T_LIB
+          "," T_DIS("SET") "}}", NULL },
+        { "a manifest cut short", "{\"layer\":{" T_LAYER "," T_DIS("SET") "}",
+          NULL },
+    };
+    struct ac_implicit_layer l;
+    char msg[128], nul[256];
+    size_t i, n;
+    int found;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        found = ac_parse_layer_manifest(t[i].json, strlen(t[i].json), &l);
+        snprintf(msg, sizeof(msg), "disable variable %s: %s",
+                 t[i].honoured ? "honoured" : "ignored", t[i].what);
+        CHECK(found && strcmp(l.disable_env,
+                              t[i].honoured ? t[i].honoured : "") == 0, msg);
+    }
+    /* The loader's whitespace includes bytes that isspace() doesn't. */
+    static const char ctrl[] = "{\"layer\"\001:\002{" T_LAYER ","
+        "\"disable_environment\"\003:{\"OFF\"\004:\"1\"}}}";
+    /* The same around the fields of a manifest that isn't plain. */
+    static const char ctrl_odd[] = "{\"layer\":{\"name\"\001:\002\"VK_LAYER_T\","
+        "\"library_path\"\003:\004\"/t.so\"," T_DIS("X\\u0041") "}}";
+    found = ac_parse_layer_manifest(ctrl, sizeof(ctrl) - 1, &l);
+    CHECK(found && strcmp(l.disable_env, "OFF") == 0,
+          "disable variable honoured: control characters between tokens");
+    found = ac_parse_layer_manifest(ctrl_odd, sizeof(ctrl_odd) - 1, &l);
+    CHECK(found && strcmp(l.name, "VK_LAYER_T") == 0 &&
+          strcmp(l.library_path, "/t.so") == 0 && !l.disable_env[0],
+          "control characters don't hide the layer of an unusual manifest");
+    n = (size_t)snprintf(nul, sizeof(nul), "{\"layer\":{" T_LAYER ","
+                         T_DIS("SET") "}} ");
+    nul[n - 1] = '\0';
+    found = ac_parse_layer_manifest(nul, n, &l);
+    CHECK(found && !l.disable_env[0], "disable variable ignored: a NUL byte");
+}
+
 int main(void)
 {
     static struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
@@ -465,6 +562,32 @@ int main(void)
         }
     }
     snprintf(env_home, sizeof(env_home), "HOME=%s", home);
+
+    /* --- Which disable variable counts. --- */
+    test_disable_variable();
+    {
+        char dir[PATH_MAX], path[PATH_MAX];
+        FILE *f;
+
+        snprintf(dir, sizeof(dir), "%s/disable", tmpdir);
+        snprintf(path, sizeof(path), "%s/a.json", dir);
+        snprintf(env_add, sizeof(env_add), "VK_IMPLICIT_LAYER_PATH=%s", dir);
+        for (i = 0; i < 2; i++) {
+            char *envp[] = { env_home, env_add, "OFF=1", "Xu0041=1", NULL };
+
+            f = mkdir_p(dir) == 0 ? fopen(path, "w") : NULL;
+            if (!f)
+                break;
+            fprintf(f, "{\"layer\":{" T_LAYER ",\"disable_environment\":"
+                       "{\"%s\":\"1\"}}}", i ? "X\\u0041" : "OFF");
+            fclose(f);
+            n = scan_child(envp, layers);
+            CHECK(n == i, i ? "a target can't hide a layer with the altered "
+                              "name of its disable variable"
+                            : "a layer the target disabled is not reported");
+        }
+        CHECK(i == 2, "disable variable fixtures");
+    }
 
     /* --- ELOOP entry before a real layer directory. --- */
     snprintf(env_add, sizeof(env_add), "VK_ADD_IMPLICIT_LAYER_PATH=%s:%s",

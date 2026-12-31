@@ -56,6 +56,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3897,7 +3898,8 @@ static int ac_vk_layer_check_interval(void)
 struct ac_implicit_layer {
     char name[AC_MANIFEST_STR_LEN];
     char library_path[AC_MANIFEST_STR_LEN];
-    char disable_env[AC_MANIFEST_STR_LEN];   /* empty if manifest has none */
+    char disable_env[AC_MANIFEST_STR_LEN];   /* empty if the manifest has none
+                                              * we can rely on */
 };
 
 /* Known-legitimate implicit overlay/compat/vendor layer name prefixes.
@@ -3932,6 +3934,15 @@ static int ac_layer_name_known(const char *name)
     return 0;
 }
 
+/* The loader's JSON parser skips every byte up to 0x20, not just those
+ * isspace() accepts. */
+static size_t json_skip_ws(const char *json, size_t len, size_t i)
+{
+    while (i < len && (unsigned char)json[i] <= ' ')
+        i++;
+    return i;
+}
+
 /* Finds "key" as a JSON object key (a targeted extractor for the small,
  * well-defined Vulkan layer manifest schema, not a general JSON parser)
  * followed by ':' and a quoted string, and copies the string's content
@@ -3961,15 +3972,13 @@ static int json_extract_string(const char *json, size_t json_len,
         if (!hit)
             return 0;
         q = hit + needle_len;
-        while (q < end && isspace((unsigned char)*q))
-            q++;
+        q = json + json_skip_ws(json, json_len, (size_t)(q - json));
         if (q >= end || *q != ':') {
             p = hit + 1;
             continue;
         }
         q++;
-        while (q < end && isspace((unsigned char)*q))
-            q++;
+        q = json + json_skip_ws(json, json_len, (size_t)(q - json));
         if (q >= end || *q != '"') {
             p = hit + 1;
             continue;
@@ -3989,57 +3998,194 @@ static int json_extract_string(const char *json, size_t json_len,
     return 0;
 }
 
-/* Same idea as json_extract_string(), but "disable_environment"'s JSON
- * value is an object whose single key is the variable name -- e.g.
- * "disable_environment": { "DISABLE_MANGOHUD": "1" } -- so this needs
- * the first key inside that object, not a plain string value. */
-static int json_extract_disable_env(const char *json, size_t json_len,
-                                     char *out, size_t outsz)
-{
-    static const char needle[] = "\"disable_environment\"";
-    const char *hit, *end = json + json_len;
-    const char *q;
-    size_t oi;
+/* A JSON string's bytes, without the quotes and as written in the file. */
+struct json_span {
+    const char *p;
+    size_t len;
+    int escaped;                /* has escapes, which nothing here decodes */
+};
 
-    hit = memmem(json, json_len, needle, sizeof(needle) - 1);
-    if (!hit)
-        return 0;
-    q = hit + sizeof(needle) - 1;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != ':')
-        return 0;
-    q++;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != '{')
-        return 0;
-    q++;
-    while (q < end && isspace((unsigned char)*q))
-        q++;
-    if (q >= end || *q != '"')
-        return 0;
-    q++;
-    oi = 0;
-    while (q < end && *q != '"') {
-        if (*q == '\\' && q + 1 < end)
-            q++;
-        if (oi + 1 < outsz)
-            out[oi++] = *q;
-        q++;
+/* Reads the string whose opening quote is at json[*i], and moves *i past the
+ * closing one. Returns 0 if it has none. */
+static int json_read_span(const char *json, size_t len, size_t *i,
+                          struct json_span *s)
+{
+    size_t at = *i + 1;
+
+    s->p = json + at;
+    s->escaped = 0;
+    for (; at < len && json[at] != '"'; at++) {
+        if (json[at] == '\\') {
+            s->escaped = 1;
+            at++;
+        }
     }
-    out[oi < outsz ? oi : outsz - 1] = '\0';
+    if (at >= len)
+        return 0;
+    s->len = (size_t)(json + at - s->p);
+    *i = at + 1;
+    return 1;
+}
+
+/* Is `s` the member `name`? -1 when only the loader's comparison, which
+ * ignores case, says so. */
+static int json_span_is(const struct json_span *s, const char *name)
+{
+    if (s->len != strlen(name) || strncasecmp(s->p, name, s->len) != 0)
+        return 0;
+    return memcmp(s->p, name, s->len) == 0 ? 1 : -1;
+}
+
+/* Which of names[0..n) is the member `s`, as an index? -1 for none, -2 when
+ * it is spelled differently or already in *seen. */
+static int json_member_index(const struct json_span *s,
+                             const char *const *names, int n,
+                             unsigned int *seen)
+{
+    int i, is;
+
+    for (i = 0; i < n; i++) {
+        is = json_span_is(s, names[i]);
+        if (is == 0)
+            continue;
+        if (is < 0 || (*seen & (1U << i)))
+            return -2;
+        *seen |= 1U << i;
+        return i;
+    }
+    return -1;
+}
+
+static int json_span_copy(const struct json_span *s, char *out, size_t outsz)
+{
+    if (!s->p || s->escaped || s->len >= outsz)
+        return 0;
+    memcpy(out, s->p, s->len);
+    out[s->len] = '\0';
+    return 1;
+}
+
+/* Fills in *layer, with its disable variable, when the manifest can only be
+ * read one way. Returns 0, leaving *layer alone, for any other manifest.
+ *
+ * A disable variable hides a layer from the report, so it only counts if the
+ * loader is certain to see the same one, on the same layer. The target may
+ * have written the manifest to make us find another. So there must be exactly
+ * one layer ("layer", or one element in "layers") and no other object beside
+ * it, as the loader takes some of those for layers; none of the members we
+ * look for may be repeated or spelled in another case; and there may be no
+ * escapes in a member's name or in a value we use, nor one that doesn't fit.
+ *
+ * This doesn't check that the rest is valid JSON: the loader ignores the
+ * file if it isn't. */
+static int ac_parse_plain_manifest(const char *json, size_t len,
+                                   struct ac_implicit_layer *layer)
+{
+    static const char *const root_names[] = { "layer", "layers" };
+    static const char *const layer_names[] = {
+        "name", "library_path", "disable_environment",
+    };
+    enum { NAME, LIBRARY, DISABLE, NVALUES };
+    struct json_span value[NVALUES] = { { NULL, 0, 0 } }, s;
+    struct ac_implicit_layer out;
+    unsigned int root_seen = 0, layer_seen = 0;
+    int depth = 0, layer_depth = 0, in_disable = 0, in_layers = 0, objects = 0;
+    int member = -1;            /* what the next value is, an index above */
+    size_t i;
+
+    if (memchr(json, '\0', len))
+        return 0;               /* where the loader stops reading */
+    for (i = json_skip_ws(json, len, 0); i < len;
+         i = json_skip_ws(json, len, i)) {
+        switch (json[i]) {
+        case '"':
+            if (!json_read_span(json, len, &i, &s))
+                return 0;
+            i = json_skip_ws(json, len, i);
+            if (i < len && json[i] == ':') {
+                i++;
+                member = -1;
+                if (s.escaped)
+                    return 0;
+                if (depth == 1)
+                    member = json_member_index(&s, root_names, 2, &root_seen);
+                else if (layer_depth && depth == layer_depth)
+                    member = json_member_index(&s, layer_names, NVALUES,
+                                               &layer_seen);
+                else if (in_disable && depth == layer_depth + 1 &&
+                         !value[DISABLE].p)
+                    value[DISABLE] = s;     /* the loader uses the first */
+                if (member == -2)
+                    return 0;
+            } else {
+                if (layer_depth && depth == layer_depth &&
+                    (member == NAME || member == LIBRARY))
+                    value[member] = s;
+                member = -1;
+            }
+            continue;
+        case '{':
+            depth++;
+            if (depth == 2 || (depth == 3 && in_layers)) {
+                if (objects++ || (depth == 2 && member != 0))
+                    return 0;
+                layer_depth = depth;
+            } else if (layer_depth && depth == layer_depth + 1) {
+                in_disable = member == DISABLE;
+            }
+            member = -1;
+            break;
+        case '[':
+            depth++;
+            if (depth == 2)
+                in_layers = member == 1;
+            member = -1;
+            break;
+        case '}':
+        case ']':
+            depth--;
+            if (depth <= layer_depth)
+                in_disable = 0;
+            if (depth < layer_depth)
+                layer_depth = 0;
+            if (depth < 2)
+                in_layers = 0;
+            break;
+        case ',':
+            member = -1;
+            break;
+        default:                /* a number, true, false, null */
+            break;
+        }
+        i++;
+        if (depth <= 0)
+            break;              /* the loader ignores what follows */
+    }
+    /* Both "layer" and "layers": which one counts is up to the loader. */
+    if (depth != 0 || root_seen == 3U)
+        return 0;
+    memset(&out, 0, sizeof(out));
+    if (!json_span_copy(&value[NAME], out.name, sizeof(out.name)) ||
+        !json_span_copy(&value[LIBRARY], out.library_path,
+                        sizeof(out.library_path)) ||
+        !json_span_copy(&value[DISABLE], out.disable_env,
+                        sizeof(out.disable_env)))
+        return 0;
+    *layer = out;
     return 1;
 }
 
 /* Parses one manifest of `len` bytes into *layer. Returns 1 when it has both
  * "name" and "library_path"; one missing either is skipped, not guessed at,
- * and leaves *layer all zero. This is the only code that interprets manifest
- * content, whichever process it runs in. */
+ * and leaves *layer all zero. A manifest that isn't plain (see above) gets
+ * no disable variable, so its layer is always reported. This is the only
+ * code that interprets manifest content, whichever process it runs in. */
 static int ac_parse_layer_manifest(const char *json, size_t len,
                                    struct ac_implicit_layer *layer)
 {
     memset(layer, 0, sizeof(*layer));
+    if (ac_parse_plain_manifest(json, len, layer))
+        return 1;
     if (!json_extract_string(json, len, "name", layer->name,
                              sizeof(layer->name)) ||
         !json_extract_string(json, len, "library_path", layer->library_path,
@@ -4047,8 +4193,6 @@ static int ac_parse_layer_manifest(const char *json, size_t len,
         memset(layer, 0, sizeof(*layer));
         return 0;
     }
-    (void)json_extract_disable_env(json, len, layer->disable_env,
-                                   sizeof(layer->disable_env));
     return 1;
 }
 
