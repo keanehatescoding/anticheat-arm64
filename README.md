@@ -472,10 +472,12 @@ member name may contain JSON escapes, and the values it uses may not contain
 escapes or be longer than 255 bytes. In any other manifest it is ignored, and
 the layer is reported even if the process has disabled it.
 
-Two kinds of manifest still keep a layer out of the report, although the
-loader accepts them: one whose `name` or `library_path` member is escaped or
-spelled in another case (`"Name"`) is skipped, and of several layers in one
-file only the first is reported.
+Some manifests that the loader accepts still give a missing or wrong entry.
+When a manifest breaks the rules above, `name` and `library_path` are each
+taken from the first place in the file that has that exact spelling. If either
+is only there escaped or in another case (`"Name"`), the manifest is skipped.
+Of several layers in one file only one is reported, and its name and path can
+come from different layers.
 
 **They are parsed in a separate process that has no privileges.** The
 target chooses what is in a manifest, so the daemon only finds and reads the
