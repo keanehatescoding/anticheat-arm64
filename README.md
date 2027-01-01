@@ -1177,7 +1177,7 @@ If the kernel headers were missing at install time, DKMS builds the module
 later, and with it the signing key. To enroll the key after that, run
 `sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`. A kernel built
 without module signing (Arch Linux ARM's, for example) gets an unsigned
-module: no key is created, and the command does nothing.
+module and no key is created. Without a key, the command does nothing.
 
 ### SteamOS / Steam Deck / other immutable distros
 
