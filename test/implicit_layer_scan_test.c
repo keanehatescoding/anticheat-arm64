@@ -575,11 +575,13 @@ static void test_manifest_layers(void)
         got[0] = '\0';
         for (j = 0, off = 0, libs = 1; j < m.count; j++) {
             const struct ac_implicit_layer *l = &m.layer[j];
+            int len = snprintf(got + off, sizeof(got) - off, "%.20s%s%.20s ",
+                               l->name, l->disable_env[0] ? ":" : "",
+                               l->disable_env);
 
-            off += (size_t)snprintf(got + off, sizeof(got) - off,
-                                    "%.20s%s%.20s ", l->name,
-                                    l->disable_env[0] ? ":" : "",
-                                    l->disable_env);
+            if (len < 0 || (size_t)len >= sizeof(got) - off)
+                break;
+            off += (size_t)len;
             snprintf(lib, sizeof(lib), "/%.20s.so", l->name);
             libs &= strcmp(l->library_path, lib) == 0;
         }
