@@ -606,7 +606,7 @@ rm -rf "$AC_RUNDIR"
 if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
     echo "== AC_PRIVSEP without a working parser process =="
     vkdir=$(mktemp -d /tmp/ac_mock_vk_XXXXXX)
-    echo '{"name":"VK_LAYER_AC_MOCK","library_path":"/ac.so"}' > "$vkdir/a.json"
+    echo '{"layer":{"name":"VK_LAYER_AC_MOCK","library_path":"/ac.so"}}' > "$vkdir/a.json"
     vkscan() {
         # shellcheck disable=SC2016
         env AC_PRIVSEP="$1" VK_IMPLICIT_LAYER_PATH="$vkdir" \
