@@ -2164,6 +2164,9 @@ static void test_elf_hooks(void)
             hook_links ? "links, as map_files can't be read here"
                        : "map_files");
 
+    if (getenv("AC_TEST_REQUIRE_MAP_FILES"))    /* CI, as real root */
+        CHECK(!hook_links, "map_files itself is used");
+
     CHECK(hook_status(0) == 0 && ac_privsep_mode() == AC_PRIVSEP_WORKER,
           "an unpatched function is clean, through the worker");
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
