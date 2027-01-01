@@ -85,6 +85,7 @@
 #include <sys/vfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <linux/limits.h>
 #include <linux/magic.h>
 #include <linux/openat2.h>
@@ -1830,6 +1831,9 @@ static int ac_render_hook_check_interval(void)
  * that doesn't fit makes the implicit-layer scan inconclusive (#171). */
 #define AC_ENVIRON_VAL_LEN 4096
 
+/* Most variables one ac_read_environ_vars() can look up. */
+#define AC_ENVIRON_MAX_VARS 8
+
 struct ac_environ_query {
     const char *name;                    /* variable name, no '=' */
     char value[AC_ENVIRON_VAL_LEN];       /* out */
@@ -1842,6 +1846,9 @@ struct ac_environ_query {
 
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars);
+/* strerror() for a failed ac_read_environ_vars(). */
+static const char *ac_environ_strerror(int err);
+static const char *ac_environ_where(void);
 
 /* Why a reported value is only a prefix of the real one. */
 enum ac_value_cut {
@@ -1871,6 +1878,8 @@ static const char *const AC_VK_LAYER_ENV_VARS[] = {
 };
 #define AC_VK_LAYER_ENV_VARS_COUNT \
     (sizeof(AC_VK_LAYER_ENV_VARS) / sizeof(AC_VK_LAYER_ENV_VARS[0]))
+_Static_assert(AC_VK_LAYER_ENV_VARS_COUNT <= AC_ENVIRON_MAX_VARS,
+               "check_vk_layer_env() looks these up in one read");
 
 /* CLI-facing wrapper for `scan --check-preload`. */
 static int check_ld_preload(int pid)
@@ -1878,10 +1887,12 @@ static int check_ld_preload(int pid)
     char val[AC_ENVIRON_VAL_LEN];
     enum ac_value_cut cut = AC_CUT_NONE;
     int rc = ac_read_ld_preload(pid, val, sizeof(val), &cut);
+    int saved_errno = errno;    /* the printf() below may change it */
 
+    printf("  Environment read in: %s\n", ac_environ_where());
     if (rc < 0) {
         printf("  LD_PRELOAD check: could not read /proc/%d/environ (%s)\n",
-               pid, strerror(errno));
+               pid, ac_environ_strerror(saved_errno));
         return -1;
     }
     if (rc == 0) {
@@ -1909,6 +1920,7 @@ static int check_vk_layer_env(int pid)
     }
     rc = ac_read_environ_vars(pid, vars, AC_VK_LAYER_ENV_VARS_COUNT);
     saved_errno = errno;    /* the printf()s below may change it */
+    printf("  Environment read in: %s\n", ac_environ_where());
     for (i = 0; i < AC_VK_LAYER_ENV_VARS_COUNT; i++) {
         if (!vars[i].found)
             continue;
@@ -1919,7 +1931,7 @@ static int check_vk_layer_env(int pid)
     }
     if (rc < 0) {
         printf("  Vulkan-layer check: could not fully read /proc/%d/environ (%s)%s\n",
-               pid, strerror(saved_errno),
+               pid, ac_environ_strerror(saved_errno),
                found_any ? " (matches above were still reported)" : "");
         return found_any ? 1 : -1;
     }
@@ -3307,15 +3319,39 @@ static void anon_baseline_check(int pid, const char *comm, unsigned int count,
  * for names that were actually matched (a variable that would have
  * appeared past the truncation point is indistinguishable from one
  * that was never set, so treat -1 as inconclusive, never a confident
- * "not set"). errno is set on failure. */
+ * "not set"). errno is set on failure, to AC_ENVIRON_EWORKER if the
+ * restricted process failed (#180). */
+#define AC_ENVIRON_EWORKER EPROTO
+static int ac_environ_read_routed(int fd, struct ac_environ_query *vars,
+                                  unsigned int nvars);
+
 static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
                                  unsigned int nvars)
 {
     char path[64];
+    unsigned int i;
+    int fd, rc, saved_errno;
+
+    for (i = 0; i < nvars; i++)
+        vars[i].found = vars[i].truncated = vars[i].incomplete = 0;
+    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    rc = ac_environ_read_routed(fd, vars, nvars);
+    saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return rc;
+}
+
+/* The reading and parsing, of an open environ file, which stays open. */
+static int ac_read_environ_fd(int fd, struct ac_environ_query *vars,
+                              unsigned int nvars)
+{
     char *buf;
     size_t total = 0;
     ssize_t n;
-    int fd;
     size_t pos;
     unsigned int i;
     int truncated;
@@ -3327,25 +3363,19 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
         vars[i].incomplete = 0;
     }
 
-    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
-    fd = open(path, O_RDONLY);
-    if (fd < 0)
-        return -1;
     buf = malloc(AC_ENVIRON_BUF);
-    if (!buf) {
-        close(fd);
+    if (!buf)
         return -1;
-    }
 
     /* Loop to true EOF rather than trusting a single read() to capture
      * the whole file -- a real Steam/Proton/Flatpak launch environment
      * can comfortably exceed one read's worth. */
     while (total < AC_ENVIRON_BUF - 1) {
         do {
-            n = read(fd, buf + total, AC_ENVIRON_BUF - 1 - total);
+            n = pread(fd, buf + total, AC_ENVIRON_BUF - 1 - total,
+                      (off_t)total);
         } while (n < 0 && errno == EINTR);
         if (n < 0) {
-            close(fd);
             free(buf);
             return -1;
         }
@@ -3359,13 +3389,12 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     if (total == AC_ENVIRON_BUF - 1) {
         char dummy;
         do {
-            n = read(fd, &dummy, 1);
+            n = pread(fd, &dummy, 1, (off_t)total);
         } while (n < 0 && errno == EINTR);
         if (n > 0) {
             truncated = 1;
             cut_entry = dummy != '\0';
         } else if (n < 0) {
-            close(fd);
             free(buf);
             return -1;
         } else {
@@ -3374,7 +3403,6 @@ static int ac_read_environ_vars(int pid, struct ac_environ_query *vars,
     } else {
         truncated = 0;  /* We exited due to EOF before filling the buffer */
     }
-    close(fd);
     if (total == 0) {
         free(buf);
         return 0;
@@ -4396,7 +4424,7 @@ static unsigned int ac_vklayer_worker_parse(const struct ac_manifest_buf *m,
 /* As for manifests, but for one symbol in one library. */
 #define AC_ELF_DEADLINE_MS 900
 /* The parser's own limits allow about 20 MiB of tables. */
-#define AC_ELF_WORKER_AS_LIMIT (256UL * 1024UL * 1024UL)
+#define AC_FILE_WORKER_AS_LIMIT (256UL * 1024UL * 1024UL)
 
 struct ac_elf_request {
     uint32_t magic;
@@ -4410,30 +4438,30 @@ struct ac_elf_reply {
     uint64_t size;
 };
 
-/* Reading the library, answering, and malloc() and free(). malloc() has
- * done its one-time setup by the time this applies, in
- * ac_worker_fd_valid()'s opendir(). */
-static const int ac_elf_worker_syscalls[] = {
+/* For this worker and the environment reader below. Reading the file,
+ * answering, and malloc() and free(). malloc() has done its one-time setup by
+ * the time this applies, in ac_worker_fd_valid()'s opendir(). */
+static const int ac_file_worker_syscalls[] = {
     SYS_pread64, SYS_write, SYS_exit_group,
     SYS_brk, SYS_mmap, SYS_munmap, SYS_madvise,
 };
 
-static int ac_elf_seccomp_install(void)
+static int ac_file_worker_seccomp_install(void)
 {
-    return ac_worker_seccomp_install(ac_elf_worker_syscalls,
-                                     sizeof(ac_elf_worker_syscalls) /
-                                     sizeof(ac_elf_worker_syscalls[0]));
+    return ac_worker_seccomp_install(ac_file_worker_syscalls,
+                                     sizeof(ac_file_worker_syscalls) /
+                                     sizeof(ac_file_worker_syscalls[0]));
 }
 
 /* Never raises a limit that is already lower. */
-static int ac_elf_limit_memory(void)
+static int ac_file_worker_limit_memory(void)
 {
     struct rlimit as;
 
     if (getrlimit(RLIMIT_AS, &as) != 0)
         return -1;
-    if (as.rlim_max > AC_ELF_WORKER_AS_LIMIT)
-        as.rlim_max = AC_ELF_WORKER_AS_LIMIT;
+    if (as.rlim_max > AC_FILE_WORKER_AS_LIMIT)
+        as.rlim_max = AC_FILE_WORKER_AS_LIMIT;
     if (as.rlim_cur > as.rlim_max)
         as.rlim_cur = as.rlim_max;
     return setrlimit(RLIMIT_AS, &as);
@@ -4457,7 +4485,7 @@ static _Noreturn void ac_elf_worker_main(const char *fd_arg)
         strnlen(req.symbol, sizeof(req.symbol)) == sizeof(req.symbol) ||
         fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         _exit(125);
-    if (ac_elf_limit_memory() != 0 || ac_elf_seccomp_install() != 0)
+    if (ac_file_worker_limit_memory() != 0 || ac_file_worker_seccomp_install() != 0)
         _exit(126);
     memset(&rep, 0, sizeof(rep));
     rep.magic = AC_ELF_WIRE_MAGIC;
@@ -4519,7 +4547,238 @@ static int ac_elf_worker_find(int fd, const char *symbol, uint64_t *offset_out,
     return rc;
 }
 
-/* Where manifests and ELF symbols are parsed, from AC_PRIVSEP. */
+/* ------------------------------------------------------------------ */
+/* Environment reader process (#180)                                   */
+/*                                                                      */
+/* The same again for /proc/<pid>/environ: the daemon opens the file,   */
+/* and a worker reads it and looks up the variables. Unlike a manifest  */
+/* or a library, an environment can hold secrets, so there is one more  */
+/* condition: see ac_environ_worker_private().                          */
+/* ------------------------------------------------------------------ */
+#define AC_ENVIRON_WORKER_CMD "__ac_environ_worker"
+#define AC_ENVIRON_WIRE_MAGIC 0x41435631U       /* "ACV1" */
+#define AC_ENVIRON_DEADLINE_MS 900
+#define AC_ENVIRON_NAME_LEN AC_MANIFEST_STR_LEN /* may be a disable_env */
+
+struct ac_environ_request {
+    uint32_t magic;
+    uint32_t count;
+    char name[AC_ENVIRON_MAX_VARS][AC_ENVIRON_NAME_LEN];
+};
+
+struct ac_environ_wire_var {
+    uint32_t found;
+    uint32_t truncated;
+    uint32_t incomplete;
+    char value[AC_ENVIRON_VAL_LEN];     /* zeros after the string */
+};
+
+struct ac_environ_reply {
+    uint32_t magic;
+    uint32_t err;                       /* 0, or the reader's errno */
+    struct ac_environ_wire_var var[AC_ENVIRON_MAX_VARS];
+};
+
+static int ac_environ_request_valid(const struct ac_environ_request *req)
+{
+    unsigned int i;
+
+    if (req->magic != AC_ENVIRON_WIRE_MAGIC || req->count == 0 ||
+        req->count > AC_ENVIRON_MAX_VARS)
+        return 0;
+    for (i = 0; i < req->count; i++)
+        if (!req->name[i][0] ||
+            strnlen(req->name[i], AC_ENVIRON_NAME_LEN) == AC_ENVIRON_NAME_LEN)
+            return 0;
+    return 1;
+}
+
+/* The hidden subcommand: "anticheat __ac_environ_worker 3". */
+static _Noreturn void ac_environ_worker_main(const char *fd_arg)
+{
+    struct ac_environ_query vars[AC_ENVIRON_MAX_VARS];
+    struct ac_environ_request req;
+    struct ac_environ_reply rep;
+    unsigned int i;
+    int fd = -1;
+
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 ||
+        strcmp(fd_arg, "3") != 0 || !ac_worker_fd_valid(3))
+        _exit(126);
+    if (ac_worker_recv_fd(3, &req, sizeof(req), &fd) != (ssize_t)sizeof(req) ||
+        !ac_environ_request_valid(&req))
+        _exit(125);
+    if (ac_file_worker_limit_memory() != 0 ||
+        ac_file_worker_seccomp_install() != 0)
+        _exit(126);
+    memset(vars, 0, sizeof(vars));
+    for (i = 0; i < req.count; i++)
+        vars[i].name = req.name[i];
+    memset(&rep, 0, sizeof(rep));
+    rep.magic = AC_ENVIRON_WIRE_MAGIC;
+    if (ac_read_environ_fd(fd, vars, req.count) != 0)
+        rep.err = errno ? (uint32_t)errno : EIO;
+    for (i = 0; i < req.count; i++) {
+        if (!vars[i].found)
+            continue;
+        rep.var[i].found = 1;
+        rep.var[i].truncated = vars[i].truncated != 0;
+        rep.var[i].incomplete = vars[i].incomplete != 0;
+        memcpy(rep.var[i].value, vars[i].value, strlen(vars[i].value));
+    }
+    _exit(write(3, &rep, sizeof(rep)) == (ssize_t)sizeof(rep) ? 0 : 125);
+}
+
+/* As strict as the worker allows: only a read that hit the limit may come
+ * with both an error and values, and every unused byte is zero. */
+static int ac_environ_reply_valid(const struct ac_environ_reply *rep,
+                                  unsigned int count)
+{
+    static const struct ac_environ_wire_var zero;
+    unsigned int i;
+
+    if (rep->magic != AC_ENVIRON_WIRE_MAGIC || rep->err > 4095)
+        return 0;
+    for (i = 0; i < AC_ENVIRON_MAX_VARS; i++) {
+        const struct ac_environ_wire_var *v = &rep->var[i];
+        size_t len = strnlen(v->value, sizeof(v->value));
+
+        if (!v->found) {
+            if (memcmp(v, &zero, sizeof(zero)) != 0)
+                return 0;
+            continue;
+        }
+        if (i >= count || (rep->err && rep->err != EMSGSIZE) ||
+            v->found != 1 || v->truncated > 1 || v->incomplete > 1 ||
+            (v->incomplete && rep->err != EMSGSIZE) ||
+            len == sizeof(v->value) ||
+            (v->truncated && len != sizeof(v->value) - 1) ||
+            memcmp(v->value + len, zero.value, sizeof(v->value) - len) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+/* Asks the worker at the other end of `sock`. Returns what
+ * ac_read_environ_fd() does there, or -1 with errno AC_ENVIRON_EWORKER if
+ * there is no valid reply. */
+static int ac_environ_exchange(int sock, int fd, struct ac_environ_query *vars,
+                               unsigned int nvars)
+{
+    struct ac_environ_request req;
+    struct ac_environ_reply rep;
+    struct timespec start;
+    unsigned int i;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = AC_ENVIRON_WIRE_MAGIC;
+    req.count = nvars;
+    if (nvars > AC_ENVIRON_MAX_VARS)
+        goto fail;
+    for (i = 0; i < nvars; i++) {
+        if (strlen(vars[i].name) >= AC_ENVIRON_NAME_LEN)
+            goto fail;
+        strcpy(req.name[i], vars[i].name);
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0 ||
+        ac_worker_send_fd(sock, &req, sizeof(req), fd, &start,
+                          AC_ENVIRON_DEADLINE_MS) != 0 ||
+        ac_worker_recv(sock, &rep, sizeof(rep), &start,
+                       AC_ENVIRON_DEADLINE_MS) != 0 ||
+        !ac_environ_reply_valid(&rep, nvars))
+        goto fail;
+    for (i = 0; i < nvars; i++) {
+        vars[i].found = (int)rep.var[i].found;
+        vars[i].truncated = (int)rep.var[i].truncated;
+        vars[i].incomplete = (int)rep.var[i].incomplete;
+        if (vars[i].found)
+            memcpy(vars[i].value, rep.var[i].value, sizeof(vars[i].value));
+    }
+    errno = (int)rep.err;
+    return rep.err ? -1 : 0;
+
+fail:
+    errno = AC_ENVIRON_EWORKER;
+    return -1;
+}
+
+/* The same, with a new worker. */
+static int ac_environ_worker_read(int fd, struct ac_environ_query *vars,
+                                  unsigned int nvars)
+{
+    int sock, rc, saved_errno;
+    pid_t pid;
+
+    if (ac_worker_spawn(AC_ENVIRON_WORKER_CMD, &sock, &pid) != 0) {
+        errno = AC_ENVIRON_EWORKER;
+        return -1;
+    }
+    rc = ac_environ_exchange(sock, fd, vars, nvars);
+    saved_errno = errno;
+    close(sock);
+    ac_worker_reap(pid);
+    errno = saved_errno;
+    return rc;
+}
+
+/* A small non-negative integer from a sysctl file, or -1. */
+static int ac_read_sysctl_int(const char *path)
+{
+    FILE *f = fopen(path, "re");
+    int v = -1;
+
+    if (!f)
+        return -1;
+    if (fscanf(f, "%d", &v) != 1 || v < 0)
+        v = -1;
+    fclose(f);
+    return v;
+}
+
+/* 1 if the worker's uid can't read a file with this owner and mode. An
+ * access ACL isn't evaluated, and counts as readable. */
+static int ac_exe_unreadable(const struct stat *st, int has_acl)
+{
+    return !has_acl && st->st_uid != AC_WORKER_UID &&
+           !(st->st_mode & S_IROTH) &&
+           !(st->st_gid == AC_WORKER_GID && (st->st_mode & S_IRGRP));
+}
+
+/* The sysctls are -1 if they can't be read. */
+static int ac_environ_private(int ptrace_scope, int suid_dumpable,
+                              int exe_unreadable)
+{
+    return ptrace_scope >= 1 ||
+           (exe_unreadable && (suid_dumpable == 0 || suid_dumpable == 2));
+}
+
+/* 1 if no other process that runs as uid 65534 can attach to a worker in the
+ * moment between its exec and its own PR_SET_DUMPABLE, and so see the
+ * environment it is given. Either Yama forbids that, or the worker's uid
+ * can't read this program's file: then the exec sets the flag to
+ * fs.suid_dumpable, which mustn't be 1. Checked each time, as sysctls can
+ * change. */
+static int ac_environ_worker_private(void)
+{
+    struct stat st;
+    int unreadable = 0;
+
+    if (stat("/proc/self/exe", &st) == 0) {
+        ssize_t acl = getxattr("/proc/self/exe", "system.posix_acl_access",
+                               NULL, 0);
+
+        unreadable = ac_exe_unreadable(
+            &st, !(acl < 0 && (errno == ENODATA || errno == ENOTSUP)));
+    }
+    return ac_environ_private(
+        ac_read_sysctl_int("/proc/sys/kernel/yama/ptrace_scope"),
+        ac_read_sysctl_int("/proc/sys/fs/suid_dumpable"), unreadable);
+}
+/* Replaced by test/privsep_test.c. */
+static int (*g_environ_private_fn)(void) = ac_environ_worker_private;
+
+/* Where manifests, ELF symbols and environments are parsed, from
+ * AC_PRIVSEP. */
 enum ac_privsep_mode {
     AC_PRIVSEP_UNSET = 0,
     AC_PRIVSEP_WORKER,          /* auto, and the first workers worked */
@@ -4562,9 +4821,29 @@ static int ac_elf_worker_probe(void)
     return rc != -2;
 }
 
+/* And for the environment reader, with this process's own environment. */
+static int ac_environ_worker_probe(void)
+{
+    struct ac_environ_query q;
+    int fd = open("/proc/self/environ", O_RDONLY | O_CLOEXEC);
+    int tries, ok = 0;
+
+    if (fd < 0)
+        return 0;
+    for (tries = 0; tries < 3 && !ok; tries++) {
+        memset(&q, 0, sizeof(q));
+        q.name = "AC_PRIVSEP";
+        ok = ac_environ_worker_read(fd, &q, 1) == 0 || errno == EMSGSIZE;
+    }
+    close(fd);
+    return ok;
+}
+
+/* The environment reader isn't started where it wouldn't be private. */
 static int ac_privsep_probe(void)
 {
-    return ac_vklayer_worker_probe() && ac_elf_worker_probe();
+    return ac_vklayer_worker_probe() && ac_elf_worker_probe() &&
+           (!g_environ_private_fn() || ac_environ_worker_probe());
 }
 
 /* The mode, decided on first use. It never changes after that: if a worker
@@ -4586,8 +4865,8 @@ static enum ac_privsep_mode ac_privsep_mode(void)
             logmsg(LOG_WARNING,
                    "restricted parser processes do not work here, and "
                    "AC_PRIVSEP=required forbids parsing without them: "
-                   "implicit Vulkan-layer and render-hook checks will be "
-                   "inconclusive");
+                   "implicit Vulkan-layer, render-hook and environment "
+                   "checks will be inconclusive");
         return g_privsep_mode;
     }
     if (e && *e && strcmp(e, "auto") != 0)
@@ -4599,8 +4878,9 @@ static enum ac_privsep_mode ac_privsep_mode(void)
         g_privsep_mode = AC_PRIVSEP_FALLBACK;
         logmsg(LOG_WARNING,
                "restricted parser processes do not work here: Vulkan layer "
-               "manifests and library symbols will be parsed with this "
-               "process's own privileges (AC_PRIVSEP=required forbids that)");
+               "manifests, library symbols and environments will be parsed "
+               "with this process's own privileges (AC_PRIVSEP=required "
+               "forbids that)");
     }
     return g_privsep_mode;
 }
@@ -4614,6 +4894,57 @@ static const char *ac_privsep_mode_str(void)
                                      "does not work here";
     default:                  return "this process, AC_PRIVSEP=off";
     }
+}
+
+/* ac_privsep_mode_str() for environments, with their extra condition. */
+static const char *ac_environ_where(void)
+{
+    enum ac_privsep_mode mode = ac_privsep_mode();
+
+    if ((mode == AC_PRIVSEP_WORKER || mode == AC_PRIVSEP_REQUIRED) &&
+        !g_environ_private_fn())
+        return mode == AC_PRIVSEP_WORKER ?
+                   "this process, as other processes could look into a "
+                   "restricted one" :
+                   "no process, as others could look into a restricted one "
+                   "(AC_PRIVSEP=required)";
+    return ac_privsep_mode_str();
+}
+
+static const char *ac_environ_strerror(int err)
+{
+    return err == AC_ENVIRON_EWORKER ?
+               "the restricted process for it failed or can't be used" :
+               strerror(err);
+}
+
+/* ac_read_environ_fd() in the process AC_PRIVSEP says. A failed worker never
+ * causes a read in this process. The callers report it. */
+static int ac_environ_read_routed(int fd, struct ac_environ_query *vars,
+                                  unsigned int nvars)
+{
+    static int warned;
+    enum ac_privsep_mode mode = ac_privsep_mode();
+
+    if (mode != AC_PRIVSEP_WORKER && mode != AC_PRIVSEP_REQUIRED)
+        return ac_read_environ_fd(fd, vars, nvars);
+    if (g_environ_private_fn())
+        return ac_environ_worker_read(fd, vars, nvars);
+    if (!warned)
+        logmsg(LOG_WARNING,
+               "other processes of uid %d could look into a restricted "
+               "process that reads an environment, so environments are %s. "
+               "To fix this, install the daemon with mode 0711 and keep "
+               "fs.suid_dumpable at 0 or 2, or set kernel.yama.ptrace_scope "
+               "to 1", AC_WORKER_UID,
+               mode == AC_PRIVSEP_WORKER ?
+                   "read with this process's own privileges" :
+                   "not read (AC_PRIVSEP=required)");
+    warned = 1;
+    if (mode == AC_PRIVSEP_WORKER)
+        return ac_read_environ_fd(fd, vars, nvars);
+    errno = AC_ENVIRON_EWORKER;
+    return -1;
 }
 
 /* Returns 0, or -1 when the symbol wasn't found or the worker failed. Either
@@ -5371,6 +5702,59 @@ static int ac_open_target_dir(int pid, const char *which)
     return open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
 }
 
+/* Sets disabled[i] for each of the `count` layers that `pid`'s environment
+ * turns off.
+ *
+ * Mirrors the loader (loader_implicit_layer_is_enabled): the disable variable
+ * counts whenever it is SET, even to an empty string, and takes priority over
+ * VK_LOADER_LAYERS_ENABLE. The one thing that still loads such a layer is
+ * naming it exactly in VK_INSTANCE_LAYERS, which the loader adds with no
+ * disable check. If that list was truncated to fit our buffer we can't rule
+ * the name out, so keep the layer. After a read error the remaining layers are
+ * all kept and reported (fail toward visibility): another read would likely
+ * fail too, and a target that makes each one slow must not hold up the daemon
+ * once per layer.
+ *
+ * The loader has two further ways to load a layer despite its disable variable
+ * -- the application requesting it by name, and an override layer listing it --
+ * and neither is visible in environ. So a layer whose library is already mapped
+ * is kept too (see ac_layer_library_mapped()). We don't parse override
+ * manifests: one that hasn't loaded its components yet is a known gap of this
+ * heuristic. */
+static void ac_find_disabled_layers(int pid,
+                                    const struct ac_implicit_layer *layers,
+                                    unsigned int count, unsigned char *disabled)
+{
+    /* [0] VK_INSTANCE_LAYERS, then the variables of layers[idx[...]] */
+    struct ac_environ_query q[AC_ENVIRON_MAX_VARS];
+    unsigned int idx[AC_ENVIRON_MAX_VARS];
+    unsigned int i = 0, k, n;
+
+    memset(disabled, 0, count);
+    while (i < count) {
+        memset(q, 0, sizeof(q));
+        q[0].name = "VK_INSTANCE_LAYERS";
+        for (n = 1; i < count && n < AC_ENVIRON_MAX_VARS; i++) {
+            if (!layers[i].disable_env[0])
+                continue;
+            q[n].name = layers[i].disable_env;
+            idx[n++] = i;
+        }
+        if (n == 1 || ac_read_environ_vars(pid, q, n) != 0)
+            return;
+        for (k = 1; k < n; k++) {
+            const struct ac_implicit_layer *l = &layers[idx[k]];
+
+            disabled[idx[k]] =
+                q[k].found &&
+                !(q[0].found &&
+                  (q[0].truncated ||
+                   ac_layer_in_name_list(l->name, q[0].value))) &&
+                !ac_layer_library_mapped(pid, l->library_path);
+        }
+    }
+}
+
 /* Fills out[] with the implicit layers active for `pid`. Returns how many,
  * or -1 when the scan is inconclusive: g_implicit_scan_why says why, and
  * out[0..g_implicit_scan_partial) holds the layers that were found. */
@@ -5381,11 +5765,12 @@ static int ac_scan_active_implicit_layers(int pid,
     struct ac_implicit_layer found[AC_MAX_IMPLICIT_LAYERS];
     struct ac_implicit_scan scan = { .layers = found };
     struct ac_target_fs t = { .pid = pid, .rootfd = -1, .cwdfd = -1 };
+    unsigned char disabled[AC_MAX_IMPLICIT_LAYERS];
     unsigned int nactive = 0, i;
     char home[PATH_MAX] = "";
     char dirs[256][PATH_MAX];
     unsigned int ndirs = 0;
-    struct ac_environ_query q[6];
+    struct ac_environ_query q[7];
     char xdg_config_home[AC_ENVIRON_VAL_LEN];
     char xdg_data_home[AC_ENVIRON_VAL_LEN];
     char xdg_config_dirs[AC_ENVIRON_VAL_LEN];
@@ -5400,15 +5785,14 @@ static int ac_scan_active_implicit_layers(int pid,
     memset(xdg_data_dirs, 0, sizeof(xdg_data_dirs));
     memset(vk_implicit_path, 0, sizeof(vk_implicit_path));
 
-    for (j = 0; j < 6; j++) {
-        memset(&q[j], 0, sizeof(q[j]));
-    }
+    memset(q, 0, sizeof(q));
     q[0].name = "XDG_CONFIG_HOME";
     q[1].name = "XDG_DATA_HOME";
     q[2].name = "XDG_CONFIG_DIRS";
     q[3].name = "XDG_DATA_DIRS";
     q[4].name = "VK_IMPLICIT_LAYER_PATH";
     q[5].name = "HOME";
+    q[6].name = "VK_ADD_IMPLICIT_LAYER_PATH";
 
     /* Read the target's own environ for XDG + VK_IMPLICIT_LAYER_PATH.
      * An incomplete read (failure or a value that didn't fit our buffer)
@@ -5417,9 +5801,12 @@ static int ac_scan_active_implicit_layers(int pid,
      * previous baseline instead of replacing it with a partial result. */
     g_implicit_scan_why = "";
     g_implicit_scan_partial = 0;
-    if (ac_read_environ_vars(pid, q, 6) != 0)
+    if (ac_read_environ_vars(pid, q, 7) != 0)
         return ac_implicit_scan_fail(errno == EMSGSIZE ?
                                      "environment too large to read in full" :
+                                     errno == AC_ENVIRON_EWORKER ?
+                                     "the restricted process that reads the "
+                                     "environment failed or can't be used" :
                                      "environment could not be read");
     for (j = 0; j < 6; j++) {
         if (q[j].found && q[j].truncated)
@@ -5513,20 +5900,13 @@ static int ac_scan_active_implicit_layers(int pid,
      * in that case, so adding its directories would surface manifests
      * that the loader never actually loads. */
     if (!have_vip) {
-        struct ac_environ_query aq;
-        memset(&aq, 0, sizeof(aq));
-        aq.name = "VK_ADD_IMPLICIT_LAYER_PATH";
-        if (ac_read_environ_vars(pid, &aq, 1) != 0)
-            return ac_implicit_scan_fail(errno == EMSGSIZE ?
-                                         "environment too large to read in full" :
-                                         "environment could not be read");
-        if (aq.found && aq.truncated)
+        if (q[6].found && q[6].truncated)
             return ac_implicit_scan_fail("a layer search-path variable is "
                                          "too long to read in full");
-        if (aq.found && aq.value[0]) {
+        if (q[6].found && q[6].value[0]) {
             /* Same as VK_IMPLICIT_LAYER_PATH: entries are manifest
              * directories used as-is (no implicit_layer.d suffix). */
-            if (ac_split_path_list(aq.value, "", dirs, &ndirs) < 0)
+            if (ac_split_path_list(q[6].value, "", dirs, &ndirs) < 0)
                 return -1;
         }
     }
@@ -5582,38 +5962,10 @@ static int ac_scan_active_implicit_layers(int pid,
     if (t.cwdfd >= 0)
         close(t.cwdfd);
 
+    ac_find_disabled_layers(pid, found, scan.count, disabled);
     for (i = 0; i < scan.count && nactive < outcap; i++) {
-        if (found[i].disable_env[0]) {
-            /* [0] the layer's disable variable, [1] VK_INSTANCE_LAYERS */
-            struct ac_environ_query q[2];
-
-            memset(q, 0, sizeof(q));
-            q[0].name = found[i].disable_env;
-            q[1].name = "VK_INSTANCE_LAYERS";
-            /* Mirrors the loader (loader_implicit_layer_is_enabled): the
-             * disable variable counts whenever it is SET, even to an empty
-             * string, and takes priority over VK_LOADER_LAYERS_ENABLE. The
-             * one thing that still loads such a layer is naming it exactly
-             * in VK_INSTANCE_LAYERS, which the loader adds with no disable
-             * check. If that list was truncated to fit our buffer we can't
-             * rule the name out, so keep the layer. A read error also falls
-             * through and reports the layer (fail toward visibility).
-             *
-             * The loader has two further ways to load a layer despite its
-             * disable variable -- the application requesting it by name,
-             * and an override layer listing it -- and neither is visible in
-             * environ. So a layer whose library is already mapped is kept
-             * too (see ac_layer_library_mapped()). We don't parse override
-             * manifests: one that hasn't loaded its components yet is a
-             * known gap of this heuristic. */
-            if (ac_read_environ_vars(pid, q, 2) == 0 && q[0].found &&
-                !(q[1].found &&
-                  (q[1].truncated ||
-                   ac_layer_in_name_list(found[i].name, q[1].value))) &&
-                !ac_layer_library_mapped(pid, found[i].library_path))
-                continue;   /* explicitly disabled for this process */
-        }
-        out[nactive++] = found[i];
+        if (!disabled[i])
+            out[nactive++] = found[i];
     }
     if (scan.incomplete) {
         g_implicit_scan_partial = nactive;
@@ -7786,6 +8138,7 @@ static int cmd_start(int argc, char **argv)
     logmsg(LOG_INFO, "Vulkan layer manifests and library symbols are parsed "
                      "in: %s",
            ac_privsep_mode_str());
+    logmsg(LOG_INFO, "environments are read in: %s", ac_environ_where());
     {
         struct ac_proc_id self;
 
@@ -8000,6 +8353,8 @@ int main(int argc, char **argv)
         ac_vklayer_worker_main(argv[2]);
     if (argc == 3 && strcmp(argv[1], AC_ELF_WORKER_CMD) == 0)
         ac_elf_worker_main(argv[2]);
+    if (argc == 3 && strcmp(argv[1], AC_ENVIRON_WORKER_CMD) == 0)
+        ac_environ_worker_main(argv[2]);
 
     /* ac_report() writes to TCP/unix report sockets from the monitor loop
      * and, via logmsg() at LOG_CRIT, from any other command path. If the

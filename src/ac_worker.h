@@ -44,8 +44,8 @@
  *
  * exec resets that flag while the daemon's file is readable by the worker's
  * uid, so between the exec and the entry point another nobody process could
- * attach to a worker. An execute-only (0711) installed binary closes that
- * window; it is a later step of #180. */
+ * attach to a worker. Installing the binary as execute-only (0711) closes
+ * that window, unless fs.suid_dumpable is 1; so does Yama. */
 #define AC_WORKER_UID 65534
 #define AC_WORKER_GID 65534
 #define AC_WORKER_TIMEOUT_SEC 1

@@ -47,7 +47,8 @@ package_hypranticheat() {
     backup=('etc/logrotate.d/anticheat')
 
     cd "$_reponame-$pkgver"
-    install -Dm755 anticheat "$pkgdir/usr/bin/anticheat"
+    # Execute-only for other users: see the install target in the Makefile.
+    install -Dm711 anticheat "$pkgdir/usr/bin/anticheat"
     # Not enabled by the package -- see the unit's own header comment.
     install -Dm644 packaging/systemd/anticheat.service \
         "$pkgdir/usr/lib/systemd/system/anticheat.service"

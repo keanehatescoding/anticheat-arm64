@@ -265,7 +265,7 @@ rc=0
 PATH="$WORK/fakebin:$PATH" "$HELPER" install "$VERSION" >"$WORK/built.log" 2>&1 || rc=$?
 expect "failing to install a built module is an error, not a deferral" test "$rc" -eq 6
 expect "daemon runs" anticheat --help >/dev/null
-expect_mode /usr/bin/anticheat "755 root:root"
+expect_mode /usr/bin/anticheat "711 root:root"
 expect_mode /var/lib/anticheat/mok "700 root:root"
 
 systemd-analyze verify /usr/lib/systemd/system/anticheat.service \

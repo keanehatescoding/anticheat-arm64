@@ -19,8 +19,9 @@
  *   - whole scans go through it, and never fall back to in-process parsing
  *     once it has worked.
  *
- * The manifest parser is checked for all of these. The ELF symbol parser has
- * the same start-up code, and is checked for what is its own.
+ * The manifest parser is checked for all of these. The ELF symbol parser and
+ * the environment reader have the same start-up code, and are checked for what
+ * is their own.
  *
  * Run: make privsep-test && sudo ./test/privsep_test
  */
@@ -1305,6 +1306,20 @@ static int scan_without_workers(struct ac_implicit_layer *out)
     return n;
 }
 
+static int private_calls;
+
+static int env_private(void)
+{
+    private_calls++;
+    return 1;
+}
+
+static int env_not_private(void)
+{
+    private_calls++;
+    return 0;
+}
+
 static void test_scans(void)
 {
     static struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
@@ -1321,6 +1336,14 @@ static void test_scans(void)
     n = scan_target(1, layers);
     CHECK(n == 2, "and still honours a layer's disable variable");
     n = scan_without_workers(layers);
+    CHECK(n == -1 && g_implicit_scan_partial == 0 &&
+          strstr(g_implicit_scan_why, "reads the environment") != NULL &&
+          ac_privsep_mode() == AC_PRIVSEP_WORKER,
+          "a worker that fails later makes the scan inconclusive when it "
+          "was to read the environment");
+    g_environ_private_fn = env_not_private;     /* read in this process */
+    n = scan_without_workers(layers);
+    g_environ_private_fn = env_private;
     CHECK(n == -1 && g_implicit_scan_partial == 0 &&
           strstr(g_implicit_scan_why, "parser process") != NULL &&
           ac_privsep_mode() == AC_PRIVSEP_WORKER,
@@ -1485,13 +1508,13 @@ static void test_elf_lookups(void)
 }
 
 /* How a worker that got this request ends. */
-static int elf_worker_exit(const struct ac_elf_request *req, size_t len, int fd)
+static int worker_exit(const char *cmd, const void *req, size_t len, int fd)
 {
     struct timespec start;
     int sock, wstatus = 0, sent;
     pid_t pid;
 
-    if (ac_worker_spawn(AC_ELF_WORKER_CMD, &sock, &pid) != 0)
+    if (ac_worker_spawn(cmd, &sock, &pid) != 0)
         return -1;
     clock_gettime(CLOCK_MONOTONIC, &start);
     sent = fd >= 0 ? ac_worker_send_fd(sock, req, len, fd, &start, 900)
@@ -1552,20 +1575,22 @@ static void test_elf_requests(void)
     memset(&req, 0, sizeof(req));
     req.magic = AC_ELF_WIRE_MAGIC;
     strcpy(req.symbol, ELF_SYMBOL);
-    CHECK(fd >= 0 && elf_worker_exit(&req, sizeof(req), fd) == 0,
+    CHECK(fd >= 0 && worker_exit(AC_ELF_WORKER_CMD, &req, sizeof(req), fd) == 0,
           "control: a worker answers a good request and exits");
-    CHECK(elf_worker_exit(&req, sizeof(req), -1) == 125,
+    CHECK(worker_exit(AC_ELF_WORKER_CMD, &req, sizeof(req), -1) == 125,
           "it refuses a request without a descriptor");
-    CHECK(elf_worker_exit(&req, sizeof(req) - 1, fd) == 125, "a short one");
+    CHECK(worker_exit(AC_ELF_WORKER_CMD, &req, sizeof(req) - 1, fd) == 125,
+          "a short one");
     memset(req.symbol, 'x', sizeof(req.symbol));
-    CHECK(elf_worker_exit(&req, sizeof(req), fd) == 125,
+    CHECK(worker_exit(AC_ELF_WORKER_CMD, &req, sizeof(req), fd) == 125,
           "a symbol name that doesn't end");
     strcpy(req.symbol, ELF_SYMBOL);
     req.magic++;
-    CHECK(elf_worker_exit(&req, sizeof(req), fd) == 125, "another magic");
+    CHECK(worker_exit(AC_ELF_WORKER_CMD, &req, sizeof(req), fd) == 125,
+          "another magic");
     req.magic--;
     if (pipe2(p, O_CLOEXEC) == 0) {
-        CHECK(elf_worker_exit(&req, sizeof(req), p[0]) == 125,
+        CHECK(worker_exit(AC_ELF_WORKER_CMD, &req, sizeof(req), p[0]) == 125,
               "and a descriptor that is no regular file");
         close(p[0]);
         close(p[1]);
@@ -1720,8 +1745,418 @@ static void test_elf_hooks(void)
     g_privsep_mode = AC_PRIVSEP_UNSET;
 }
 
+/* --- The environment reader. ------------------------------------------ */
+
+/* The worker and this process say the same about these variables in fd, which
+ * this closes: `want_rc`, and with -1 also `want_errno`. The result is in
+ * vars. */
+static int environ_agree(int fd, struct ac_environ_query *vars,
+                         unsigned int nvars, int want_rc, int want_errno)
+{
+    static struct ac_environ_query here[AC_ENVIRON_MAX_VARS];
+    int rc1, rc2, err1, err2, ok;
+    unsigned int i;
+
+    if (fd < 0)
+        return 0;
+    memcpy(here, vars, nvars * sizeof(*vars));
+    errno = 0;
+    rc1 = ac_read_environ_fd(fd, here, nvars);
+    err1 = errno;
+    errno = 0;
+    rc2 = ac_environ_worker_read(fd, vars, nvars);
+    err2 = errno;
+    close(fd);
+    ok = rc1 == want_rc && rc2 == want_rc &&
+         (want_rc == 0 || (err1 == want_errno && err2 == want_errno));
+    for (i = 0; i < nvars; i++)
+        ok = ok && here[i].found == vars[i].found &&
+             (!here[i].found ||
+              (here[i].truncated == vars[i].truncated &&
+               here[i].incomplete == vars[i].incomplete &&
+               strcmp(here[i].value, vars[i].value) == 0));
+    if (!ok)
+        fprintf(stderr, "  wanted %d/%d: here %d/%d, worker %d/%d\n", want_rc,
+                want_errno, rc1, err1, rc2, err2);
+    return ok;
+}
+
+static void test_environ_reads(void)
+{
+    static const char env[] = "A=1\0\0EMPTY=\0AB=2\0A=3\0B=x=y";
+    static const char *const names[AC_ENVIRON_MAX_VARS] = {
+        "A", "EMPTY", "NONE", "B", "AB", "A", "=", "AC"
+    };
+    static struct ac_environ_query q[AC_ENVIRON_MAX_VARS];
+    static char big[AC_ENVIRON_BUF + 64];
+    int i, p[2];
+
+    for (i = 0; i < AC_ENVIRON_MAX_VARS; i++)
+        q[i].name = names[i];
+    CHECK(environ_agree(elf_file(env, sizeof(env), 0), q, AC_ENVIRON_MAX_VARS,
+                        0, 0) &&
+          q[0].found && strcmp(q[0].value, "1") == 0 &&
+          q[1].found && !q[1].value[0] && !q[2].found &&
+          strcmp(q[3].value, "x=y") == 0 && strcmp(q[4].value, "2") == 0 &&
+          q[5].found && strcmp(q[5].value, "1") == 0,
+          "a worker looks up as many variables as fit, as this process does");
+    CHECK(environ_agree(elf_file("", 0, 0), q, 2, 0, 0) && !q[0].found,
+          "an empty environment has none");
+
+    /* A value longer than the buffer for it. */
+    memset(big, 'x', sizeof(big));
+    memcpy(big, "A=", 2);
+    big[2 + AC_ENVIRON_VAL_LEN] = '\0';
+    CHECK(environ_agree(elf_file(big, AC_ENVIRON_VAL_LEN + 3, 0), q, 1, 0, 0) &&
+          q[0].found && q[0].truncated && !q[0].incomplete &&
+          strlen(q[0].value) == AC_ENVIRON_VAL_LEN - 1,
+          "a long value is marked as cut");
+
+    /* More than is read, with B's value across the limit. */
+    memset(big, 'x', sizeof(big));
+    memcpy(big, "A=1", 4);
+    memcpy(big + AC_ENVIRON_BUF - 11, "\0B=", 3);
+    q[1].name = "B";
+    q[2].name = "NONE";
+    CHECK(environ_agree(elf_file(big, sizeof(big), 0), q, 3, -1, EMSGSIZE) &&
+          q[0].found && !q[0].incomplete && q[1].found && q[1].incomplete &&
+          strcmp(q[1].value, "xxxxxxx") == 0 && !q[2].found,
+          "what was read of one that is too large is still returned");
+
+    if (pipe2(p, O_CLOEXEC) == 0) {
+        CHECK(environ_agree(p[0], q, 1, -1, ESPIPE) && !q[0].found,
+              "and a read error is passed on");
+        close(p[1]);
+    }
+}
+
+static void test_environ_requests(void)
+{
+    static struct ac_environ_request req, bad;
+    int fd = elf_file("A=1", 4, 0);
+
+    req.magic = AC_ENVIRON_WIRE_MAGIC;
+    req.count = 1;
+    strcpy(req.name[0], "A");
+#define EXIT_OF(r, len, fd) worker_exit(AC_ENVIRON_WORKER_CMD, r, len, fd)
+    CHECK(fd >= 0 && EXIT_OF(&req, sizeof(req), fd) == 0,
+          "control: a worker answers a good request and exits");
+    CHECK(EXIT_OF(&req, sizeof(req), -1) == 125,
+          "it refuses a request without a descriptor");
+    CHECK(EXIT_OF(&req, sizeof(req) - 1, fd) == 125, "a short one");
+    bad = req;
+    bad.magic++;
+    CHECK(EXIT_OF(&bad, sizeof(bad), fd) == 125, "another magic");
+    bad = req;
+    bad.count = 0;
+    CHECK(EXIT_OF(&bad, sizeof(bad), fd) == 125, "one for no variables");
+    bad = req;
+    bad.count = 2;
+    CHECK(EXIT_OF(&bad, sizeof(bad), fd) == 125, "an empty name");
+    memset(&bad.name, 'x', sizeof(bad.name));
+    bad.count = 1;
+    CHECK(EXIT_OF(&bad, sizeof(bad), fd) == 125, "a name that doesn't end");
+    bad.count = AC_ENVIRON_MAX_VARS + 1;
+    memset(&bad.name, 0, sizeof(bad.name));
+    for (int i = 0; i < AC_ENVIRON_MAX_VARS; i++)
+        bad.name[i][0] = 'A';
+    CHECK(EXIT_OF(&bad, sizeof(bad), fd) == 125, "and too many");
+#undef EXIT_OF
+    close(fd);
+}
+
+/* What ac_environ_exchange() returns for two variables when the peer answers
+ * with the first len bytes of rep. */
+static int environ_from_peer(const struct ac_environ_reply *rep, size_t len,
+                             struct ac_environ_query *q, int *err)
+{
+    static char buf[sizeof(*rep) + 1];
+    int sv[2], rc;
+    pid_t pid;
+
+    memset(q, 0, 2 * sizeof(*q));
+    q[0].name = "A";
+    q[1].name = "B";
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0)
+        return -99;
+    memcpy(buf, rep, sizeof(*rep));
+    pid = fork();
+    if (pid == 0) {
+        static struct ac_environ_request req;
+        int fd;
+
+        close(sv[0]);
+        if (ac_worker_recv_fd(sv[1], &req, sizeof(req), &fd) < 0 ||
+            (len && write(sv[1], buf, len) < 0))
+            _exit(1);
+        _exit(0);
+    }
+    close(sv[1]);
+    errno = 0;
+    rc = pid > 0 ? ac_environ_exchange(sv[0], 2, q, 2) : -99;
+    *err = errno;
+    close(sv[0]);
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+    return rc;
+}
+
+static void test_environ_fake_peers(void)
+{
+    static struct ac_environ_reply good, r;
+    static struct ac_environ_query q[2];
+    const size_t size = sizeof(good);
+    int err;
+
+    good.magic = AC_ENVIRON_WIRE_MAGIC;
+    good.var[0].found = 1;
+    strcpy(good.var[0].value, "1");
+
+    CHECK(environ_from_peer(&good, size, q, &err) == 0 && q[0].found &&
+          strcmp(q[0].value, "1") == 0 && !q[1].found,
+          "control: an environment peer that follows the protocol is believed");
+    r = good;
+    r.err = EMSGSIZE;
+    r.var[0].incomplete = 1;
+    CHECK(environ_from_peer(&r, size, q, &err) == -1 && err == EMSGSIZE &&
+          q[0].found && q[0].incomplete, "and when it read only a part");
+    memset(&r, 0, sizeof(r));
+    r.magic = AC_ENVIRON_WIRE_MAGIC;
+    r.err = EIO;
+    CHECK(environ_from_peer(&r, size, q, &err) == -1 && err == EIO &&
+          !q[0].found, "and when it couldn't read");
+
+#define REFUSED(len, what) \
+    CHECK(environ_from_peer(&r, len, q, &err) == -1 && \
+          err == AC_ENVIRON_EWORKER && !q[0].found && !q[1].found, what)
+    r = good;
+    REFUSED(0, "one that exits is a failure");
+    REFUSED(size - 1, "a short environment reply is refused");
+    REFUSED(size + 1, "an oversized one is refused");
+    r.magic++;
+    REFUSED(size, "another magic is refused");
+    r = good;
+    r.err = 4096;
+    REFUSED(size, "no errno is refused");
+    r = good;
+    r.err = EIO;
+    REFUSED(size, "a value with a read error is refused");
+    r = good;
+    r.var[0].found = 2;
+    REFUSED(size, "an unknown \"found\" is refused");
+    r = good;
+    r.var[0].found = 0;
+    REFUSED(size, "a value of a variable that isn't set is refused");
+    r = good;
+    r.var[2] = good.var[0];
+    REFUSED(size, "a variable that wasn't asked for is refused");
+    r = good;
+    r.var[0].truncated = 1;
+    REFUSED(size, "a short value marked as cut is refused");
+    r = good;
+    r.var[0].incomplete = 1;
+    REFUSED(size, "an incomplete value in a complete read is refused");
+    r = good;
+    r.var[0].value[9] = 'x';
+    REFUSED(size, "bytes after a value are refused");
+    r = good;
+    memset(r.var[0].value, 'x', sizeof(r.var[0].value));
+    REFUSED(size, "a value that doesn't end is refused");
+#undef REFUSED
+}
+
+/* Starts exe_fd, a copy of this program, which waits after its exec. */
+static pid_t spawn_ready(int exe_fd, char *const envp[])
+{
+    char *argv[] = { (char *)"privsep_test", (char *)"__ac_test_ready", NULL };
+    int p[2], ready;
+    pid_t pid;
+
+    if (exe_fd < 0 || pipe2(p, O_CLOEXEC) != 0)
+        return -1;
+    pid = fork();
+    if (pid == 0) {
+        if (dup2(p[1], 1) == 1)
+            fexecve(exe_fd, argv, envp);
+        _exit(127);
+    }
+    close(p[1]);
+    ready = pid > 0 && probe_wait_ready(p[0]);
+    close(p[0]);
+    if (pid > 0 && !ready) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    return pid;
+}
+
+#define MANY_LAYERS 20
+
+static void test_environ_routing(void)
+{
+    static struct ac_implicit_layer layers[MANY_LAYERS];
+    static char vars[MANY_LAYERS][32];
+    char *envp[MANY_LAYERS + 2];
+    unsigned char disabled[MANY_LAYERS];
+    char val[AC_ENVIRON_VAL_LEN];
+    int i, n = 0, ok, exe = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    enum ac_value_cut cut;
+    pid_t pid;
+
+    /* Every other layer is turned off, but number 4 is also asked for. */
+    envp[n++] = (char *)"VK_INSTANCE_LAYERS=VK_LAYER_M4";
+    for (i = 0; i < MANY_LAYERS; i++) {
+        snprintf(layers[i].name, sizeof(layers[i].name), "VK_LAYER_M%d", i);
+        strcpy(layers[i].library_path, "/nonexistent.so");
+        if (i != 6)             /* has no such variable */
+            snprintf(layers[i].disable_env, sizeof(layers[i].disable_env),
+                     "AC_M_OFF%d", i);
+        snprintf(vars[i], sizeof(vars[i]), "AC_M_OFF%d=", i);
+        if (i % 2 == 0)
+            envp[n++] = vars[i];
+    }
+    envp[n] = NULL;
+    pid = spawn_ready(exe, envp);
+    close(exe);
+    CHECK(pid > 0, "start a process with many disable variables");
+    if (pid <= 0)
+        return;
+
+    g_privsep_mode = AC_PRIVSEP_REQUIRED;
+    private_calls = 0;
+    ac_find_disabled_layers(pid, layers, MANY_LAYERS, disabled);
+    for (i = 0, ok = 1; i < MANY_LAYERS; i++)
+        ok = ok && disabled[i] == (i % 2 == 0 && i != 4 && i != 6);
+    CHECK(ok && private_calls == 3,
+          "the disabled layers are found, with several in each read");
+    CHECK(ac_read_ld_preload(pid, val, sizeof(val), &cut) == 0,
+          "\"required\" reads an environment in a worker");
+
+    g_environ_private_fn = env_not_private;
+    private_calls = 0;
+    ac_find_disabled_layers(pid, layers, MANY_LAYERS, disabled);
+    for (i = 0, ok = 1; i < MANY_LAYERS; i++)
+        ok = ok && !disabled[i];
+    CHECK(ok && private_calls == 1,
+          "after a failed read no more are tried, and no layer is disabled");
+    errno = 0;
+    CHECK(ac_read_ld_preload(pid, val, sizeof(val), &cut) == -1 &&
+          errno == AC_ENVIRON_EWORKER,
+          "\"required\" reads none where others could look into the worker");
+    g_privsep_mode = AC_PRIVSEP_WORKER;
+    CHECK(ac_read_ld_preload(pid, val, sizeof(val), &cut) == 0 &&
+          strstr(ac_environ_where(), "this process") != NULL,
+          "there, \"auto\" reads it in this process, and says so");
+    g_environ_private_fn = env_private;
+
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+        g_ac_worker_stale_pids[i] = pid;
+    errno = 0;
+    CHECK(ac_read_ld_preload(pid, val, sizeof(val), &cut) == -1 &&
+          errno == AC_ENVIRON_EWORKER && check_ld_preload(pid) == -1 &&
+          check_vk_layer_env(pid) == -1,
+          "a failed worker is inconclusive, not \"not set\"");
+    for (i = 0; i < AC_WORKER_MAX_STALE; i++)
+        g_ac_worker_stale_pids[i] = 0;
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+}
+
+/* A copy of this program with that mode, open for reading. */
+static int exe_copy(mode_t mode)
+{
+    char path[] = "/tmp/ac_privsep_exe_XXXXXX", buf[65536];
+    int in = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    int out = mkostemp(path, O_CLOEXEC), fd = -1;
+    ssize_t n = -1;
+
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    while (in >= 0 && (n = read(in, buf, sizeof(buf))) > 0)
+        if (write(out, buf, (size_t)n) != n)
+            break;
+    if (n == 0 && fchmod(out, mode) == 0)
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    close(out);
+    close(in);
+    unlink(path);
+    return fd;
+}
+
+/* 1 if uid 65534 can look into a program with that file mode which it has
+ * started, 0 if that is denied. */
+static int can_look_into(mode_t mode)
+{
+    int wstatus = 0, fd = exe_copy(mode);
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        char *envp[] = { NULL };
+        int err = 0, seen;
+        pid_t child;
+
+        if (probe_drop_worker_uid() != 0 || (child = spawn_ready(fd, envp)) < 0)
+            _exit(9);
+        seen = probe_environ(child, &err);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        _exit(seen ? 1 : err == EACCES ? 0 : 9);
+    }
+    close(fd);
+    if (pid <= 0 || waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus))
+        return -1;
+    return WEXITSTATUS(wstatus);
+}
+
+static void test_environ_private(void)
+{
+    struct stat st;
+
+    CHECK(ac_environ_private(1, 1, 0) && ac_environ_private(3, -1, 0),
+          "a worker is private with Yama's ptrace_scope at 1 or more");
+    CHECK(!ac_environ_private(0, 0, 0) && !ac_environ_private(-1, 2, 0),
+          "without it, not if its file is readable");
+    CHECK(ac_environ_private(0, 0, 1) && ac_environ_private(-1, 2, 1),
+          "but if the file is not");
+    CHECK(!ac_environ_private(0, 1, 1) && !ac_environ_private(0, -1, 1),
+          "unless fs.suid_dumpable is 1 or unknown");
+
+    memset(&st, 0, sizeof(st));
+    st.st_mode = S_IFREG | 0711;
+    CHECK(ac_exe_unreadable(&st, 0), "0711 is not readable");
+    CHECK(!ac_exe_unreadable(&st, 1), "an access ACL may allow it");
+    st.st_mode = S_IFREG | 0755;
+    CHECK(!ac_exe_unreadable(&st, 0), "0755 is readable");
+    st.st_mode = S_IFREG | 0751;
+    CHECK(ac_exe_unreadable(&st, 0), "0751 is not");
+    st.st_gid = AC_WORKER_GID;
+    CHECK(!ac_exe_unreadable(&st, 0), "but is to its group");
+    st.st_mode = S_IFREG | 0711;
+    st.st_uid = AC_WORKER_UID;
+    CHECK(!ac_exe_unreadable(&st, 0), "and 0711 to its owner");
+
+    /* What the kernel really does. */
+    CHECK(can_look_into(0755) == 1,
+          "control: uid 65534 can look into its own process");
+    CHECK(can_look_into(0711) ==
+              (ac_read_sysctl_int("/proc/sys/fs/suid_dumpable") == 1),
+          "but not when the program's file has mode 0711");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "__ac_test_ready") == 0) {
+        if (write(1, "R", 1) != 1)
+            return 1;
+        for (;;)
+            pause();
+    }
+    if (argc == 3 && strcmp(argv[1], AC_ENVIRON_WORKER_CMD) == 0)
+        ac_environ_worker_main(argv[2]);
     if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0)
         ac_vklayer_worker_main(argv[2]);
     if (argc == 3 && strcmp(argv[1], AC_ELF_WORKER_CMD) == 0)
@@ -1729,8 +2164,8 @@ int main(int argc, char **argv)
     if (argc == 4 && strcmp(argv[1], "__ac_test_forbidden") == 0) {
         long nr = strtol(argv[3], NULL, 10);
 
-        if ((strcmp(argv[2], AC_ELF_WORKER_CMD) == 0
-                 ? ac_elf_seccomp_install()
+        if ((strcmp(argv[2], AC_VKLAYER_WORKER_CMD) != 0
+                 ? ac_file_worker_seccomp_install()
                  : ac_vklayer_seccomp_install()) < 0)
             _exit(125);
         (void)syscall(nr, 0, 0, 0, 0, 0, 0);
@@ -1743,11 +2178,15 @@ int main(int argc, char **argv)
     }
     /* As in the daemon. */
     signal(SIGPIPE, SIG_IGN);
+    /* Not up to the system's sysctls. test_environ_private() and
+     * test/privsep_test.sh check the real decision. */
+    g_environ_private_fn = env_private;
 
     test_blocked_worker_status();
     test_non_dumpable_ancestor();
     test_forbidden(AC_VKLAYER_WORKER_CMD);
     test_forbidden(AC_ELF_WORKER_CMD);
+    test_forbidden(AC_ENVIRON_WORKER_CMD);
     test_forbidden_exec(AC_VKLAYER_WORKER_CMD, SYS_mmap,
                         "mmap kills a manifest worker with SIGSYS");
     test_worker_entry_refusal();
@@ -1768,6 +2207,11 @@ int main(int argc, char **argv)
     test_elf_requests();
     test_elf_fake_peers();
     test_elf_hooks();
+    test_environ_reads();
+    test_environ_requests();
+    test_environ_fake_peers();
+    test_environ_routing();
+    test_environ_private();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

@@ -182,6 +182,8 @@ int main(void)
     enum ac_value_cut cut;
     int i, rc;
 
+    /* The restricted process needs root: test/privsep_test.c covers it. */
+    setenv("AC_PRIVSEP", "off", 1);
     for (i = 0; i < PAD_STRS; i++) {
         pads[i] = make_pad(i);
         if (!pads[i]) {

@@ -89,7 +89,7 @@ on localhost, so put a reverse proxy in front of it.
 %make_build CFLAGS="%{optflags}" daemon
 
 %install
-install -Dm755 anticheat %{buildroot}%{_bindir}/anticheat
+install -Dm711 anticheat %{buildroot}%{_bindir}/anticheat
 install -Dm644 packaging/systemd/anticheat.service %{buildroot}%{_unitdir}/anticheat.service
 install -Dm644 packaging/logrotate/anticheat %{buildroot}%{_sysconfdir}/logrotate.d/anticheat
 install -dm755 %{buildroot}%{_localstatedir}/lib/anticheat/baselines
@@ -121,7 +121,8 @@ install -m600 packaging/server/ac_server.env %{buildroot}%{_sysconfdir}/antichea
 %files
 %license LICENSE
 %doc README.md THREAT_MODEL.md TROUBLESHOOTING.md
-%{_bindir}/anticheat
+# Execute-only for other users: see the install target in the Makefile.
+%attr(0711,root,root) %{_bindir}/anticheat
 %{_unitdir}/anticheat.service
 %config(noreplace) %{_sysconfdir}/logrotate.d/anticheat
 %dir %attr(0755,root,root) %{_localstatedir}/lib/anticheat
