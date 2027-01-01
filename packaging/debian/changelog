@@ -1,3 +1,13 @@
+hypranticheat (0.9.0-2) unstable; urgency=medium
+
+  * Add hypranticheat-server, the ban-pipeline report server.
+  * hypranticheat-dkms: install without kernel headers also works with DKMS
+    older than 3.1.5; the module is built once the headers are there.
+  * hypranticheat-dkms: make the signing key's directory readable by root
+    only.
+
+ -- keanehatescoding <noreply@users.noreply.github.com>  Wed, 30 Dec 2026 12:00:00 +0000
+
 hypranticheat (0.9.0-1) unstable; urgency=medium
 
   * First tagged upstream release (pre-1.0; kernel module not independently

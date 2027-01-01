@@ -1,5 +1,6 @@
 #!/usr/bin/make -f
-# Builds the two hypranticheat / hypranticheat-dkms binary packages. See
+# Builds the hypranticheat, hypranticheat-dkms and hypranticheat-server
+# binary packages. See
 # packaging/debian/README.md for how to actually invoke this (debian/ has
 # to be staged at the repo root first -- dpkg-buildpackage doesn't look in
 # packaging/debian for it).
@@ -23,20 +24,24 @@ override_dh_auto_test:
 	# kernel's headers -- see dkms.conf). .github/workflows/ci.yml
 	# already runs the mock suite on every push; nothing to duplicate
 	# here.
+	python3 -m py_compile server/ac_server.py
 
-# --no-enable: don't enable (and so don't start) the daemon on install --
-# the kernel module ships in the separate hypranticheat-dkms package and
-# may not be built/loaded yet. An already-enabled unit is still
-# restarted on upgrade so it picks up the new binary.
+# Neither service is enabled (and so started) on install, unlike Debian's
+# default. The daemon needs the kernel module, which ships in the separate
+# hypranticheat-dkms package and may not be built/loaded yet; if the admin
+# has enabled it, it is still restarted on upgrade so it picks up the new
+# binary. The server can't run until the admin has set its keys; it is
+# restarted on upgrade the same way. Don't add --no-start: it leaves a running
+# service stopped after an upgrade, and running after the package is removed.
 override_dh_installsystemd:
-	dh_installsystemd --no-enable
+	dh_installsystemd -phypranticheat --name=anticheat --no-enable
+	dh_installsystemd -phypranticheat-server --name=ac_server --no-enable
 
 override_dh_auto_install:
 	install -Dm755 anticheat debian/hypranticheat/usr/bin/anticheat
-	# lib/, not usr/lib/: the unit directory every debhelper 13 release's
-	# dh_installsystemd scans, so it generates the maintscripts for it.
-	install -Dm644 packaging/systemd/anticheat.service \
-	        debian/hypranticheat/lib/systemd/system/anticheat.service
+	# dh_installsystemd installs it from there, into the unit directory
+	# that is right for the Debian release (lib/ or usr/lib/).
+	cp packaging/systemd/anticheat.service debian/hypranticheat.anticheat.service
 	# Under /etc, so dh_installdeb marks it as a conffile automatically.
 	install -Dm644 packaging/logrotate/anticheat \
 	        debian/hypranticheat/etc/logrotate.d/anticheat
@@ -56,3 +61,27 @@ override_dh_auto_install:
 	# somewhere to write regardless of install order -- same reasoning
 	# as scripts/dkms-install.sh and the AUR package.
 	install -dm700 debian/hypranticheat-dkms/var/lib/anticheat/mok
+	install -Dm755 scripts/dkms-helper.sh \
+	        debian/hypranticheat-dkms/usr/lib/hypranticheat/dkms-helper.sh
+
+	install -Dm755 server/ac_server.py \
+	        debian/hypranticheat-server/usr/lib/hypranticheat-server/ac_server.py
+	install -Dm600 packaging/server/ac_server.env \
+	        debian/hypranticheat-server/etc/anticheat/ac_server.env
+	# Where dh_installsystemd and dh_installsysusers pick them up.
+	sh packaging/server/gen-unit.sh > debian/hypranticheat-server.ac_server.service
+	cp packaging/server/sysusers.conf debian/hypranticheat-server.sysusers
+
+# Not part of the compat 13 sequence. The user has to exist before the
+# service can be started.
+execute_before_dh_installsystemd:
+	dh_installsysusers
+
+# dh_fixperms makes every file world-readable, which would undo the
+# root-only modes of the module signing key's directory and the server's
+# keys, so set them again afterwards.
+override_dh_fixperms:
+	dh_fixperms
+	chmod 0700 debian/hypranticheat-dkms/var/lib/anticheat/mok
+	chmod 0750 debian/hypranticheat-server/etc/anticheat
+	chmod 0600 debian/hypranticheat-server/etc/anticheat/ac_server.env

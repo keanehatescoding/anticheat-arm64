@@ -759,6 +759,40 @@ file and the network). It relies on the `SIGTERM` handling above for a
 clean stop/restart, so no `KillSignal=` override is needed. See the
 comment block at the top of the file for the install steps.
 
+The `hypranticheat-server` package (see `packaging/`) installs the same unit
+without those steps. It is disabled until you set the keys in
+`/etc/anticheat/ac_server.env` and run `systemctl enable --now ac_server`.
+Its script is `/usr/lib/hypranticheat-server/ac_server.py` and its database
+is in `/var/lib/hypranticheat-server/`; use those paths in an `ExecStart=`
+override, e.g. to add `--trust-proxy`.
+
+To move from a manual install to the package, install the package, then run
+the commands below before you start its service. The old unit in
+`/etc/systemd/system` would otherwise be used instead of the package's, and
+the package starts with an empty database. Your keys in
+`/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
+your version. You need the `sqlite3` CLI. Look up the `--db` path the old
+service uses with `systemctl cat ac_server`, and if it isn't
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. They are
+chained so that a failed copy leaves the old unit in place:
+
+```sh
+sudo test -f /var/lib/anticheat/ac_server.db &&
+sudo systemctl disable --now ac_server &&
+sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
+sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db" &&
+sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db &&
+sudo rm /etc/systemd/system/ac_server.service &&
+sudo systemctl daemon-reload
+```
+
+If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
+the script and `--db` paths in them to the package's, given above, and run
+`sudo systemctl daemon-reload` again. Then run
+`sudo systemctl enable --now ac_server`. Also change any scheduled backup to
+the package's command under "Backups" below, or it will keep copying the old
+database.
+
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
 put a reverse proxy in front for anything beyond localhost/LAN and pass
 `--trust-proxy` so rate limiting and each report's recorded `source_addr`
@@ -821,19 +855,29 @@ matters operationally (`reports` is useful history but not
 authoritative). SQLite's own online backup handles this without stopping
 the server, using the external `sqlite3` CLI (a separate package on most
 distros — it's not a Python dependency and isn't installed just because
-`ac_server.py` imports the stdlib `sqlite3` module):
+`ac_server.py` imports the stdlib `sqlite3` module). For a manual install:
 
 ```sh
 sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/anticheat/backups
-sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/anticheat/backups/ac_server-$(date +%F).db"
+sudo -u anticheat sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/anticheat/backups/ac_server-$(date +%F).db"
+```
+
+For the `hypranticheat-server` package (the backups are outside its state
+directory because purging the Debian package deletes that):
+
+```sh
+sudo install -d -m 0700 -o anticheat -g anticheat /var/backups/hypranticheat-server
+sudo -u anticheat sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /var/backups/hypranticheat-server/ac_server-$(date +%F).db"
 ```
 
 The backup directory must exist before the first run — `.backup` fails
 with "unable to open database file" if its parent directory is missing,
-it won't create one. Run the `sqlite3` line from cron/a systemd timer
+it won't create one. Run the `sqlite3` line as the `anticheat` user (or
+root) from cron/a systemd timer
 once the directory's in place; WAL mode (already enabled — see
 `Store._connect()`) means this doesn't block concurrent reads/writes
-while it runs.
+while it runs. In a crontab, write the date as
+`$(date +\%F)`: cron ends the command at a `%` without a backslash.
 
 `server/test_server.sh` exercises the full server (report → review → ban
 → query → unban → query) with no root and no kernel module, and CI runs
@@ -1124,7 +1168,8 @@ MOK setup as `scripts/dkms-install.sh`, wired into `pacman`'s own
 `post_install`/`post_upgrade`/`pre_remove` hooks instead of a manual
 script run — see `packaging/aur/README.md`.
 
-**Debian / Ubuntu:** `packaging/debian/` is a `debian/` control directory
+**Debian 13+ / Ubuntu LTS (24.04 with the HWE kernel, 26.04):**
+`packaging/debian/` is a `debian/` control directory
 (stage it as `debian/` at the repo root to build — see
 `packaging/debian/README.md`) producing the same `hypranticheat`/
 `hypranticheat-dkms` split, with the DKMS + MOK setup wired into
@@ -1135,10 +1180,16 @@ archive — build a local `.deb` with `dpkg-buildpackage`.
 `rpmbuild` spec producing the same split, with the DKMS + MOK setup in
 `%post`/`%preun` scriptlets — see `packaging/fedora/README.md`.
 
-The AUR package has been built and verified on a real Arch machine (see
-its README); the Debian and Fedora packaging has not yet been run through
-a real `dpkg-buildpackage`/`rpmbuild` + install cycle — see the "Not yet
-verified" section in each one's README before relying on it.
+All three also build `hypranticheat-server`, the report server (see
+"Deployment" above). `.github/workflows/packaging.yml` builds, installs and
+removes every package in containers on each pull request; loading the
+module and real Secure Boot enrollment are not tested there.
+
+If the kernel headers were missing at install time, DKMS builds the module
+later, and with it the signing key. To enroll the key after that, run
+`sudo /usr/lib/hypranticheat/dkms-helper.sh enroll-mok`. A kernel built
+without module signing (Arch Linux ARM's, for example) gets an unsigned
+module and no key is created. Without a key, the command does nothing.
 
 ### SteamOS / Steam Deck / other immutable distros
 
@@ -1331,12 +1382,14 @@ THREAT_MODEL.md          adversary, explicit non-goals, production-readiness sta
 TROUBLESHOOTING.md       crash/panic recovery, blacklisting, filing a bug report
 RELEASING.md             versioning scheme + release checklist
 LICENSE                  MIT
-packaging/aur/           AUR PKGBUILD (hypranticheat + hypranticheat-dkms split package)
+packaging/aur/           AUR PKGBUILD (hypranticheat, -dkms and -server split package)
 packaging/debian/        debian/ control dir for a .deb (same split package)
 packaging/fedora/        rpmbuild .spec for an .rpm (same split package)
+packaging/server/        files shared by the three hypranticheat-server packages
 packaging/systemd/       anticheat.service unit for the daemon (see "Running the daemon")
 packaging/logrotate/     logrotate snippet for /var/log/anticheat.log
 .github/workflows/ci.yml CI: userspace build + mock suite, module smoke build
+.github/workflows/packaging.yml  CI: scripts/packaging-smoke.sh for each distribution
 test.sh                  end-to-end live test (root)
 diag.sh                  root diagnostics (dmesg, discovery, module walk)
 test/mock_anticheat.c    LD_PRELOAD mock of /dev/anticheat (no-root tests)
@@ -1361,6 +1414,10 @@ test/thread_exit_migration_test.c  live test: leader thread exits via
 test/ioctl_fuzz.c        fuzzes every AC_IOCTL_* (malformed sizes, bad
                          pointers): `make ioctl-fuzz` -- mock dry run
                          no-root/CI, full run needs root + a real module
+scripts/dkms-helper.sh   DKMS install + Secure Boot enrollment steps shared by
+                         dkms-install.sh and the packages
+scripts/packaging-smoke.sh  builds, lints, installs and removes the packages
+                         in a throwaway container
 scripts/kasan_boot_test.sh  boots a KASAN+lockdep kernel in a VM, insmods
                          the real module, runs the real ioctl_fuzz above
                          against it -- nightly + on-demand, see README

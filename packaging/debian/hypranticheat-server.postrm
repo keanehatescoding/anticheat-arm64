@@ -1,0 +1,15 @@
+#!/bin/sh
+# Removes the server's database (bans and reports) on purge only -- "remove"
+# keeps it. systemd creates the directory (StateDirectory=), so dpkg doesn't
+# track it. The "anticheat" user stays, as Debian recommends.
+set -e
+
+case "$1" in
+    purge)
+        rm -rf /var/lib/hypranticheat-server
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

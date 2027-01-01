@@ -1,11 +1,12 @@
 pkgbase = hypranticheat
 	pkgdesc = Kernel-mode anticheat: syscall/module integrity, ptrace denial, RWX/anon-exec detection
 	pkgver = 0.9.0
-	pkgrel = 1
+	pkgrel = 2
 	url = https://github.com/keanehatescoding/anticheat-arm64
 	arch = aarch64
 	license = MIT
 	makedepends = dkms
+	makedepends = python
 	source = hypranticheat-0.9.0.tar.gz::https://github.com/keanehatescoding/anticheat-arm64/archive/refs/tags/v0.9.0.tar.gz
 	sha256sums = bca164dd4d4f52046f7208f13674273868803693b139ba0680685565416f3458
 
@@ -22,3 +23,10 @@ pkgname = hypranticheat-dkms
 	depends = dkms
 	provides = anticheat-dkms
 	backup = etc/dkms/framework.conf.d/anticheat.conf
+
+pkgname = hypranticheat-server
+	pkgdesc = Ban-pipeline report server for a kernel-mode anticheat
+	arch = any
+	depends = python
+	depends = sqlite
+	backup = etc/anticheat/ac_server.env
