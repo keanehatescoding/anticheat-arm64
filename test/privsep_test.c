@@ -2100,6 +2100,30 @@ static int hook_status(int what)
     return rc;
 }
 
+static void test_render_lib_names(void)
+{
+    static const struct {
+        const char *name;
+        int want;
+    } t[] = {
+        { "libEGL.so", 1 }, { "libEGL.so.1", 1 }, { "libEGL.so.1.10.275", 1 },
+        { "libEGL.so (deleted)", 1 }, { "libEGL.so.1 (deleted)", 1 },
+        { "libEGL.so.", 0 }, { "libEGL.so..1", 0 }, { "libEGL.so.1.", 0 },
+        { "libEGL.so.1..2", 0 }, { "libEGL.so.1. (deleted)", 0 },
+        { "libEGL.so.evil", 0 }, { "libEGL.so.1a", 0 }, { "libEGL.so1", 0 },
+        { "libEGL.s", 0 },
+    };
+    char msg[96];
+    size_t i;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        snprintf(msg, sizeof(msg), "\"%s\" is %sa name of libEGL.so",
+                 t[i].name, t[i].want ? "" : "not ");
+        CHECK(render_lib_name_matches(t[i].name, "libEGL.so",
+                                      strlen("libEGL.so")) == t[i].want, msg);
+    }
+}
+
 static void test_elf_hooks(void)
 {
     static const struct {
@@ -2663,6 +2687,7 @@ int main(int argc, char **argv)
     test_elf_translation();
     test_elf_requests();
     test_elf_fake_peers();
+    test_render_lib_names();
     test_elf_hooks();
     test_environ_reads();
     test_environ_requests();
