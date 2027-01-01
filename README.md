@@ -790,25 +790,72 @@ the package starts with an empty database. Your keys in
 `/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
 your version. You need the `sqlite3` CLI. Look up the `--db` path the old
 service uses with `systemctl cat ac_server`, and if it isn't
-`/var/lib/anticheat/ac_server.db`, change that path in the commands. They are
-chained so that a failed copy leaves the old unit in place:
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. Without a
+`--db`, it is `ac_server.db`. Write a relative path as an absolute one: it
+starts at the unit's `WorkingDirectory`, which is `/var/lib/anticheat` in the
+unit from this repository.
+
+The copy replaces any database the package already has. Removing the package
+doesn't delete its database (only purging the Debian one does), so if you used
+the package before, check for one and save it first, to look up bans that are
+only in there:
 
 ```sh
+sudo test ! -e /root/ac_server.before-move.db &&
+sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /root/ac_server.before-move.db"
+```
+
+The commands are chained so that a failed copy leaves the old unit in place.
+The last step but one moves that unit to `/root/ac_server.service.manual`, so
+any settings you changed in it aren't lost. If you have moved before, the copies from
+then may still be in `/root`. The block that would overwrite one does nothing, so
+rename that copy and run the block again:
+
+```sh
+sudo test ! -e /root/ac_server.service.manual &&
 sudo test -f /var/lib/anticheat/ac_server.db &&
 sudo systemctl disable --now ac_server &&
 sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
 sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db" &&
 sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db &&
-sudo rm /etc/systemd/system/ac_server.service &&
+sudo mv /etc/systemd/system/ac_server.service /root/ac_server.service.manual &&
 sudo systemctl daemon-reload
 ```
 
+If a command fails, don't go on to the steps below. If it was the last one, the
+old unit has already been moved, so put it back first:
+
+```sh
+sudo mv /root/ac_server.service.manual /etc/systemd/system/ac_server.service &&
+sudo systemctl daemon-reload
+```
+
+Then start the old service again with `sudo systemctl enable --now ac_server`,
+fix the cause, and run this block of commands again. Don't repeat the command
+before it: the package's database may by now be a copy of the old one, and would
+overwrite the one you saved.
+
+If you had edited the old unit itself, e.g. its `--host` or `--port`, put those
+settings in an override with `sudo systemctl edit ac_server`. The package's
+unit has the defaults, so without this the server only listens on
+`127.0.0.1:8787`. To change `ExecStart=`, put an empty `ExecStart=` line before
+the new one, and use the package's script and `--db` paths, given above.
+
 If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
 the script and `--db` paths in them to the package's, given above, and run
-`sudo systemctl daemon-reload` again. Then run
-`sudo systemctl enable --now ac_server`. Also change any scheduled backup to
-the package's command under "Backups" below, or it will keep copying the old
-database.
+`sudo systemctl daemon-reload` again.
+
+If your settings put a `--unix-socket` in `/var/lib/anticheat`, move it: the
+package's unit can't write there. Add `RuntimeDirectory=ac_server` under
+`[Service]` in the override, which makes systemd create `/run/ac_server` for the
+server, and use `--unix-socket /run/ac_server/ac_server.sock`. Don't put it in
+`/var/lib/hypranticheat-server`, which only root and the server can enter. Then
+change `AC_REPORT_URL` in the socket's clients and restart them once the server
+runs.
+
+Finally, run `sudo systemctl enable --now ac_server`. Also change any scheduled
+backup to the package's command under "Backups" below, or it will keep copying
+the old database.
 
 **TLS.** There's no TLS in `ac_server.py` itself (see "No TLS" above) —
 put a reverse proxy in front for anything beyond localhost/LAN and pass
