@@ -1819,6 +1819,7 @@ static char hook_sub[160] = "";         /* where the libraries are, in hook_dir:
                                          * nothing, or a name and a slash */
 static const char *hook_lib = "libEGL.so.1";    /* the library's file name */
 static int hook_no_long_links;          /* long paths can't be read */
+static char hook_path[AC_VMA_PATH];     /* the library's, as reported */
 
 /* map_files needs CAP_SYS_ADMIN outside any user namespace. Where a test has
  * less, a directory of links in its form stands in for it. The library is
@@ -2094,8 +2095,10 @@ static int hook_status(int what)
         for (i = 0; (what & HOOK_NO_WORKERS) && i < AC_WORKER_MAX_STALE; i++)
             g_ac_worker_stale_pids[i] = 0;
         for (i = 0; i < (int)AC_RENDER_APIS_COUNT; i++)
-            if (strcmp(AC_RENDER_APIS[i].symbol, ELF_SYMBOL) == 0)
+            if (strcmp(AC_RENDER_APIS[i].symbol, ELF_SYMBOL) == 0) {
                 rc = statuses[i];
+                strcpy(hook_path, libpaths[i]);
+            }
     }
     close(p[0]);
     close(hook_lib_fd);
@@ -2152,6 +2155,10 @@ static void test_hooks_long_paths(void)
     CHECK(hook_long_dir(0) == 0 && hook_status(0) == 0 &&
           hook_status(HOOK_PATCH) == 1,
           "a library is checked if its name is cut off");
+    CHECK(strlen(hook_path) == AC_VMA_PATH - 1 &&
+          strncmp(hook_path, "...", 3) == 0 &&
+          strstr(hook_path, "d/libEGL.so.1") != NULL,
+          "and the end of its path reported");
     CHECK(hook_status(HOOK_NO_LIB | HOOK_DECOY_EVIL) == -2,
           "and another file isn't taken for it");
     if (hook_links) {                   /* or else the kernel makes them */
