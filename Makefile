@@ -134,9 +134,9 @@ test/render_hook_test: test/render_hook_test.c src/anticheat.h
 	$(CC) $(CFLAGS) -o $@ $< -ldl $(LDFLAGS)
 
 # mount-namespace live test helper: dlopen()s an explicit path inside a
-# private mount namespace test.sh sets up, so the render-hook check's
-# /proc/<pid>/root/ resolution can be proven against a real target whose
-# view of a path differs from the host's. Needs root (mount namespaces,
+# private mount namespace test.sh sets up, to prove that the render-hook
+# check reads the file a target has mapped when its path names a different
+# one on the host. Needs root (mount namespaces,
 # the module) -- see test.sh.
 mount-ns-test: test/mount_ns_probe
 
