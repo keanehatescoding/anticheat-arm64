@@ -788,8 +788,21 @@ the package starts with an empty database. Your keys in
 `/etc/anticheat/ac_server.env` still apply: if the package manager asks, keep
 your version. You need the `sqlite3` CLI. Look up the `--db` path the old
 service uses with `systemctl cat ac_server`, and if it isn't
-`/var/lib/anticheat/ac_server.db`, change that path in the commands. They are
-chained so that a failed copy leaves the old unit in place:
+`/var/lib/anticheat/ac_server.db`, change that path in the commands. Write a
+relative path as an absolute one: it starts at the unit's `WorkingDirectory`,
+which is `/var/lib/anticheat` in the unit from this repository.
+
+The copy replaces any database the package already has. Removing the package
+doesn't delete its database, so if you used the package before, check for one
+and save it first, to look up bans that are only in there:
+
+```sh
+sudo sqlite3 /var/lib/hypranticheat-server/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.before-move.db"
+```
+
+The commands are chained so that a failed copy leaves the old unit in place.
+The last step but one moves that unit to `/root/ac_server.service.manual`, so
+any settings you changed in it aren't lost:
 
 ```sh
 sudo test -f /var/lib/anticheat/ac_server.db &&
@@ -797,9 +810,19 @@ sudo systemctl disable --now ac_server &&
 sudo install -d -m 0700 -o anticheat -g anticheat /var/lib/hypranticheat-server &&
 sudo sqlite3 /var/lib/anticheat/ac_server.db ".backup /var/lib/hypranticheat-server/ac_server.db" &&
 sudo chown anticheat:anticheat /var/lib/hypranticheat-server/ac_server.db &&
-sudo rm /etc/systemd/system/ac_server.service &&
+sudo mv /etc/systemd/system/ac_server.service /root/ac_server.service.manual &&
 sudo systemctl daemon-reload
 ```
+
+If a command fails, don't go on to the steps below: start the old service
+again with `sudo systemctl enable --now ac_server`, fix the cause, and run all
+the commands again.
+
+If you had edited the old unit itself, e.g. its `--host` or `--port`, put those
+settings in an override with `sudo systemctl edit ac_server`. The package's
+unit has the defaults, so without this the server only listens on
+`127.0.0.1:8787`. To change `ExecStart=`, put an empty `ExecStart=` line before
+the new one, and use the package's script and `--db` paths, given above.
 
 If you have overrides in `/etc/systemd/system/ac_server.service.d/`, change
 the script and `--db` paths in them to the package's, given above, and run
