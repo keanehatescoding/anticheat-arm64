@@ -179,11 +179,11 @@ where the relevant code lives:
   self-protection only stops ptrace-based attacks via the same kprobe
   everything else uses; nothing here hides or hardens the daemon process
   itself against an attacker who already has root.
-- **Parser bugs, except in Vulkan manifests.** Manifest JSON is parsed in a
-  restricted process (README, "Implicit Vulkan-layer manifest detection"),
-  so a bug there doesn't give a target the daemon's root privileges, unless
-  `AC_PRIVSEP` or a system that can't run that process put the parser back
-  in the daemon. ELF files and `environ` are still parsed as root. The
+- **Parser bugs, except in Vulkan manifests and ELF symbols.** Those two are
+  parsed in a restricted process (README, "Implicit Vulkan-layer manifest
+  detection"), so a bug there doesn't give a target the daemon's root
+  privileges, unless `AC_PRIVSEP` or a system that can't run that process put
+  the parsers back in the daemon. `environ` is still parsed as root. The
   restricted process shares uid 65534 with other `nobody` processes, and one
   of those could attach to it in the moment between its start and its own
   hardening.

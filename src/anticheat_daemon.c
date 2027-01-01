@@ -76,6 +76,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1289,8 +1290,11 @@ static int elf_find_symbol_offset(int fd, const char *symbol, uint64_t *offset_o
         dynstr->sh_size == 0 || dynstr->sh_size > AC_ELF_MAX_STRTAB)
         goto out;
 
+    /* Before narrowing: the allocation below is for all of sh_size. */
+    if (dynsym->sh_size / sizeof(Elf64_Sym) > AC_ELF_MAX_SYMS)
+        goto out;
     nsyms = (unsigned int)(dynsym->sh_size / sizeof(Elf64_Sym));
-    if (nsyms == 0 || nsyms > AC_ELF_MAX_SYMS)
+    if (nsyms == 0)
         goto out;
 
     syms = malloc(dynsym->sh_size);
@@ -1331,6 +1335,12 @@ out:
     return ret;
 }
 
+/* elf_find_symbol_offset() in the process AC_PRIVSEP says (#180), with the
+ * other restricted parsers below. */
+static int ac_elf_find_symbol(int fd, const char *symbol, uint64_t *offset_out,
+                              uint64_t *size_out);
+static const char *ac_privsep_mode_str(void);
+
 /* Reads `symbol` from libpath (resolved via the target's own
  * /proc/<pid>/root/ -- see below) and compares against the same offset
  * in the target pid's live memory (lib_base = that library's file-offset-0
@@ -1362,6 +1372,7 @@ static int compare_render_symbol(int pid, const char *libpath,
     char nspath[AC_VMA_PATH + 32];
     uint64_t offset, size;
     size_t checklen;
+    struct stat st;
     int fd;
     ssize_t r;
 
@@ -1383,10 +1394,13 @@ static int compare_render_symbol(int pid, const char *libpath,
      * no setns() or any persistent namespace switch needed. */
     snprintf(nspath, sizeof(nspath), "/proc/%d/root%s", pid, libpath);
 
-    fd = open(nspath, O_RDONLY);
+    /* The target may have put anything at that path: don't wait for a FIFO's
+     * writer, and don't parse a device. */
+    fd = open(nspath, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     if (fd < 0)
         return -1;
-    if (elf_find_symbol_offset(fd, symbol, &offset, &size) != 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        ac_elf_find_symbol(fd, symbol, &offset, &size) != 0) {
         close(fd);
         return -1;
     }
@@ -1623,6 +1637,7 @@ static int check_render_hooks(int pid)
     int hooked = 0;
     unsigned int i;
 
+    printf("  Library symbols parsed in: %s\n", ac_privsep_mode_str());
     render_hook_statuses_for(pid, statuses, libpaths);
     for (i = 0; i < AC_RENDER_APIS_COUNT; i++) {
         if (print_render_hook_result(pid, AC_RENDER_APIS[i].label,
@@ -4363,10 +4378,151 @@ static unsigned int ac_vklayer_worker_parse(const struct ac_manifest_buf *m,
     return done;
 }
 
-/* Where manifests are parsed, from AC_PRIVSEP. */
+/* ------------------------------------------------------------------ */
+/* ELF symbol parser process (#180)                                    */
+/*                                                                      */
+/* The target chooses which library it maps, so elf_find_symbol_offset() */
+/* gets a process like the manifest parser's. The daemon opens the file */
+/* and passes the descriptor, and one worker looks up one symbol. The   */
+/* daemon itself still reads the bytes to compare.                      */
+/*                                                                      */
+/* A worker taken over by a crafted library can name a wrong offset, and */
+/* so hide a hook or fake one. That library could do either without it: */
+/* its symbol table can say anything.                                   */
+/* ------------------------------------------------------------------ */
+#define AC_ELF_WORKER_CMD "__ac_elf_worker"
+#define AC_ELF_WIRE_MAGIC 0x41434531U           /* "ACE1" */
+#define AC_ELF_SYMBOL_LEN 64
+/* As for manifests, but for one symbol in one library. */
+#define AC_ELF_DEADLINE_MS 900
+/* The parser's own limits allow about 20 MiB of tables. */
+#define AC_ELF_WORKER_AS_LIMIT (256UL * 1024UL * 1024UL)
+
+struct ac_elf_request {
+    uint32_t magic;
+    char symbol[AC_ELF_SYMBOL_LEN];
+};
+
+struct ac_elf_reply {
+    uint32_t magic;
+    uint32_t status;                    /* 1: found */
+    uint64_t offset;
+    uint64_t size;
+};
+
+/* Reading the library, answering, and malloc() and free(). malloc() has
+ * done its one-time setup by the time this applies, in
+ * ac_worker_fd_valid()'s opendir(). */
+static const int ac_elf_worker_syscalls[] = {
+    SYS_pread64, SYS_write, SYS_exit_group,
+    SYS_brk, SYS_mmap, SYS_munmap, SYS_madvise,
+};
+
+static int ac_elf_seccomp_install(void)
+{
+    return ac_worker_seccomp_install(ac_elf_worker_syscalls,
+                                     sizeof(ac_elf_worker_syscalls) /
+                                     sizeof(ac_elf_worker_syscalls[0]));
+}
+
+/* Never raises a limit that is already lower. */
+static int ac_elf_limit_memory(void)
+{
+    struct rlimit as;
+
+    if (getrlimit(RLIMIT_AS, &as) != 0)
+        return -1;
+    if (as.rlim_max > AC_ELF_WORKER_AS_LIMIT)
+        as.rlim_max = AC_ELF_WORKER_AS_LIMIT;
+    if (as.rlim_cur > as.rlim_max)
+        as.rlim_cur = as.rlim_max;
+    return setrlimit(RLIMIT_AS, &as);
+}
+
+/* The hidden subcommand: "anticheat __ac_elf_worker 3". The request and the
+ * descriptor come from the daemon; nothing is read from the library before
+ * the filter is installed. */
+static _Noreturn void ac_elf_worker_main(const char *fd_arg)
+{
+    struct ac_elf_request req;
+    struct ac_elf_reply rep;
+    struct stat st;
+    int fd = -1;
+
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 ||
+        strcmp(fd_arg, "3") != 0 || !ac_worker_fd_valid(3))
+        _exit(126);
+    if (ac_worker_recv_fd(3, &req, sizeof(req), &fd) != (ssize_t)sizeof(req) ||
+        req.magic != AC_ELF_WIRE_MAGIC ||
+        strnlen(req.symbol, sizeof(req.symbol)) == sizeof(req.symbol) ||
+        fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        _exit(125);
+    if (ac_elf_limit_memory() != 0 || ac_elf_seccomp_install() != 0)
+        _exit(126);
+    memset(&rep, 0, sizeof(rep));
+    rep.magic = AC_ELF_WIRE_MAGIC;
+    if (elf_find_symbol_offset(fd, req.symbol, &rep.offset, &rep.size) == 0)
+        rep.status = 1;
+    _exit(write(3, &rep, sizeof(rep)) == (ssize_t)sizeof(rep) ? 0 : 125);
+}
+
+/* As far as it can be checked. An offset outside the file makes the daemon's
+ * own read fail. */
+static int ac_elf_reply_valid(const struct ac_elf_reply *rep)
+{
+    if (rep->magic != AC_ELF_WIRE_MAGIC || rep->status > 1)
+        return 0;
+    return rep->status == 1 ? rep->offset != 0
+                            : rep->offset == 0 && rep->size == 0;
+}
+
+/* Asks the worker at the other end of `sock`. Returns 0 (found), -1 (not
+ * found, or not a usable library) or -2 (no valid reply). */
+static int ac_elf_exchange(int sock, int fd, const char *symbol,
+                           uint64_t *offset_out, uint64_t *size_out)
+{
+    struct ac_elf_request req;
+    struct ac_elf_reply rep;
+    struct timespec start;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = AC_ELF_WIRE_MAGIC;
+    if (strlen(symbol) >= sizeof(req.symbol) ||
+        clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        return -2;
+    strcpy(req.symbol, symbol);
+    if (ac_worker_send_fd(sock, &req, sizeof(req), fd, &start,
+                          AC_ELF_DEADLINE_MS) != 0 ||
+        ac_worker_recv(sock, &rep, sizeof(rep), &start,
+                       AC_ELF_DEADLINE_MS) != 0 ||
+        !ac_elf_reply_valid(&rep))
+        return -2;
+    if (rep.status != 1)
+        return -1;
+    *offset_out = rep.offset;
+    *size_out = rep.size;
+    return 0;
+}
+
+/* The same, with a new worker. */
+static int ac_elf_worker_find(int fd, const char *symbol, uint64_t *offset_out,
+                              uint64_t *size_out)
+{
+    int sock, rc;
+    pid_t pid;
+
+    if (ac_worker_spawn(AC_ELF_WORKER_CMD, &sock, &pid) != 0)
+        return -2;
+    rc = ac_elf_exchange(sock, fd, symbol, offset_out, size_out);
+    close(sock);
+    ac_worker_reap(pid);
+    return rc;
+}
+
+/* Where manifests and ELF symbols are parsed, from AC_PRIVSEP. */
 enum ac_privsep_mode {
     AC_PRIVSEP_UNSET = 0,
-    AC_PRIVSEP_WORKER,          /* auto, and the first worker worked */
+    AC_PRIVSEP_WORKER,          /* auto, and the first workers worked */
     AC_PRIVSEP_REQUIRED,        /* "required": in a worker or not at all */
     AC_PRIVSEP_FALLBACK,        /* auto, but workers can't run here */
     AC_PRIVSEP_OFF,             /* "off" */
@@ -4390,8 +4546,29 @@ static int ac_vklayer_worker_probe(void)
     return 0;
 }
 
+/* The same for the ELF parser. This program's own file is the library, so it
+ * doesn't matter whether the symbol is found, only that there is an answer. */
+static int ac_elf_worker_probe(void)
+{
+    uint64_t offset, size;
+    int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    int tries, rc = -2;
+
+    if (fd < 0)
+        return 0;
+    for (tries = 0; tries < 3 && rc == -2; tries++)
+        rc = ac_elf_worker_find(fd, "probe", &offset, &size);
+    close(fd);
+    return rc != -2;
+}
+
+static int ac_privsep_probe(void)
+{
+    return ac_vklayer_worker_probe() && ac_elf_worker_probe();
+}
+
 /* The mode, decided on first use. It never changes after that: if a worker
- * that fails later made the daemon parse in its own process, a manifest that
+ * that fails later made the daemon parse in its own process, a file that
  * crashes the parser would get itself parsed as root. */
 static enum ac_privsep_mode ac_privsep_mode(void)
 {
@@ -4405,24 +4582,25 @@ static enum ac_privsep_mode ac_privsep_mode(void)
     }
     if (e && strcmp(e, "required") == 0) {
         g_privsep_mode = AC_PRIVSEP_REQUIRED;
-        if (!ac_vklayer_worker_probe())
+        if (!ac_privsep_probe())
             logmsg(LOG_WARNING,
-                   "the restricted manifest parser process does not work "
-                   "here, and AC_PRIVSEP=required forbids parsing without "
-                   "it: implicit Vulkan-layer checks will be inconclusive");
+                   "restricted parser processes do not work here, and "
+                   "AC_PRIVSEP=required forbids parsing without them: "
+                   "implicit Vulkan-layer and render-hook checks will be "
+                   "inconclusive");
         return g_privsep_mode;
     }
     if (e && *e && strcmp(e, "auto") != 0)
         logmsg(LOG_WARNING, "AC_PRIVSEP is not auto, required or off; "
                             "using auto");
-    if (ac_vklayer_worker_probe()) {
+    if (ac_privsep_probe()) {
         g_privsep_mode = AC_PRIVSEP_WORKER;
     } else {
         g_privsep_mode = AC_PRIVSEP_FALLBACK;
         logmsg(LOG_WARNING,
-               "the restricted manifest parser process does not work here: "
-               "Vulkan layer manifests will be parsed with this process's "
-               "own privileges (AC_PRIVSEP=required forbids that)");
+               "restricted parser processes do not work here: Vulkan layer "
+               "manifests and library symbols will be parsed with this "
+               "process's own privileges (AC_PRIVSEP=required forbids that)");
     }
     return g_privsep_mode;
 }
@@ -4436,6 +4614,26 @@ static const char *ac_privsep_mode_str(void)
                                      "does not work here";
     default:                  return "this process, AC_PRIVSEP=off";
     }
+}
+
+/* Returns 0, or -1 when the symbol wasn't found or the worker failed. Either
+ * makes the check inconclusive. A failed worker costs the check of this one
+ * library, so a library that breaks the parser can't stop the others from
+ * being checked. */
+static int ac_elf_find_symbol(int fd, const char *symbol, uint64_t *offset_out,
+                              uint64_t *size_out)
+{
+    enum ac_privsep_mode mode = ac_privsep_mode();
+    int rc;
+
+    if (mode != AC_PRIVSEP_WORKER && mode != AC_PRIVSEP_REQUIRED)
+        return elf_find_symbol_offset(fd, symbol, offset_out, size_out);
+    rc = ac_elf_worker_find(fd, symbol, offset_out, size_out);
+    if (rc == -2)
+        logmsg(LOG_WARNING, "the symbol parser process failed on the library "
+                            "with %s: its render-hook check is inconclusive",
+               symbol);
+    return rc == 0 ? 0 : -1;
 }
 
 /* Resolves the target process's real uid (from /proc/<pid>/status,
@@ -7585,7 +7783,8 @@ static int cmd_start(int argc, char **argv)
     signal(SIGHUP, SIG_IGN);
 
     logmsg(LOG_INFO, "anticheat daemon started (foreground=%d)", foreground);
-    logmsg(LOG_INFO, "Vulkan layer manifests are parsed in: %s",
+    logmsg(LOG_INFO, "Vulkan layer manifests and library symbols are parsed "
+                     "in: %s",
            ac_privsep_mode_str());
     {
         struct ac_proc_id self;
@@ -7795,10 +7994,12 @@ static void usage(const char *prog)
 
 int main(int argc, char **argv)
 {
-    /* Before anything else: this is the manifest parser, already without
-     * privileges, and nothing below is meant for it. */
+    /* Before anything else: this is one of the restricted parsers, already
+     * without privileges, and nothing below is meant for it. */
     if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0)
         ac_vklayer_worker_main(argv[2]);
+    if (argc == 3 && strcmp(argv[1], AC_ELF_WORKER_CMD) == 0)
+        ac_elf_worker_main(argv[2]);
 
     /* ac_report() writes to TCP/unix report sockets from the monitor loop
      * and, via logmsg() at LOG_CRIT, from any other command path. If the

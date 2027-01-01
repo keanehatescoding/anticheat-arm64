@@ -291,6 +291,11 @@ byte-for-byte. The reference copy is whatever the target itself is
 currently using, read fresh at check time, so there's nothing to maintain
 as Mesa/NVIDIA driver or Vulkan loader versions change.
 
+The target also chooses that file, so its ELF headers are parsed in a
+separate process without privileges, described under "Implicit Vulkan-layer
+manifest detection" below. If that process fails on a library, the check of
+that library is inconclusive.
+
 **Compares the symbol's whole declared length, not a fixed guess.** The
 ELF symbol table carries each function's actual size (`st_size`); the
 check reads and compares exactly that many bytes (clamped to
@@ -479,25 +484,32 @@ is only there escaped or in another case (`"Name"`), the manifest is skipped.
 Of several layers in one file only one is reported, and its name and path can
 come from different layers.
 
-**They are parsed in a separate process that has no privileges.** The
-target chooses what is in a manifest, so the daemon only finds and reads the
-files. The parsing happens in a short-lived copy of the daemon that runs as
+**Manifests and library symbols are parsed in a separate process that has no
+privileges.** The target chooses what is in a manifest, so the daemon only
+finds and reads the files. The parsing happens in a short-lived copy of the daemon that runs as
 uid 65534 (`nobody`) with no capabilities, no environment and no open file
 but its socket, and with a seccomp filter that allows three system calls:
 receive, write and exit. It ends itself after a second, handles up to 64
 manifests, and returns only fixed-size strings, which the daemon checks. A
 manifest that breaks the parser makes that scan inconclusive.
-`AC_PRIVSEP` in the daemon's environment controls this:
+
+The render-hook check finds its symbols in the same kind of process, one for
+each library. That process is given the library as an open, read-only file
+and answers with the symbol's offset and size. Its filter also allows reading
+from an open file at an offset and managing its own memory, which is limited
+to 256 MiB.
+
+`AC_PRIVSEP` in the daemon's environment controls both:
 
 | `AC_PRIVSEP` | |
 |---|---|
 | `auto` (default) | Use the separate process. If it doesn't work on this system when first tried, log a warning and parse in the daemon itself. Once it has worked, later failures never cause that. |
-| `required` | Never parse in the daemon itself: without the separate process, the check is inconclusive. |
+| `required` | Never parse in the daemon itself: without the separate process, both checks are inconclusive. |
 | `off` | Always parse in the daemon itself. |
 
 The daemon logs which one applies when it starts, and
-`scan --check-implicit-layers` prints it. The other parsers of data from the
-target (ELF symbols, `environ`) still run in the daemon.
+`scan --check-implicit-layers` and `scan --check-hooks` print it. The
+target's `environ` is still parsed in the daemon.
 `test/privsep_test.sh` checks the restrictions as real root.
 
 **A small, explicitly non-exhaustive allowlist** of common legitimate
@@ -1171,7 +1183,7 @@ and no root. A separate CI step (not part of `make ci` itself) then runs a
 `test/ioctl_fuzz` dry run against the mock
 (`IOCTL_FUZZ_SAFE_POINTERS_ONLY=1` — see "ioctl fuzzing" above for why), and
 another checks the shell scripts with `shellcheck`.
-2. **Restricted parser process**: builds the daemon with the runner's own
+2. **Restricted parser processes**: builds the daemon with the runner's own
    compiler and runs `test/privsep_test.sh` as root, on arm64 and on x86-64.
 3. **Kernel module**: fetches a pinned linux-6.12 LTS source tree, prepares
    it (`defconfig` + `scripts` + `modules_prepare`), and builds `anticheat.ko`
@@ -1329,10 +1341,9 @@ test.sh                  end-to-end live test (root)
 diag.sh                  root diagnostics (dmesg, discovery, module walk)
 test/mock_anticheat.c    LD_PRELOAD mock of /dev/anticheat (no-root tests)
 test/mock_test.sh        mock test suite: `make test-mock`
-test/privsep_test.sh     restricted manifest parser process with real
-                         privileges (root, no module); runs
-                         test/vklayer_privsep_test.c: `make
-                         vklayer-privsep-test daemon mock` first
+test/privsep_test.sh     restricted parser processes with real privileges
+                         (root, no module); runs test/privsep_test.c:
+                         `make privsep-test daemon mock` first
 test/compat_ioctl_layout_test.c  AArch32 layout of AC_IOCTL_SCAN_GET + compat conversion: `make compat-ioctl-layout-test`
 test/priv_drop_test.c    live test: proves ac_ioctl() rechecks CAP_SYS_ADMIN
                          (root, real module -- run via test.sh)

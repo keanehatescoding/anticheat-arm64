@@ -662,8 +662,37 @@ int ac_worker_remaining_ms(const struct timespec *start, uint32_t deadline_ms)
     return (int)rem_ms;
 }
 
-int ac_worker_send(int sock, const void *buf, size_t len,
-                   const struct timespec *start, uint32_t deadline_ms)
+/* One sendmsg() of a packet with a descriptor attached. */
+static ssize_t ac_worker_sendmsg_fd(int sock, const void *buf, size_t len,
+                                    int pass_fd)
+{
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    struct msghdr msg;
+    struct iovec iov;
+    struct cmsghdr *c;
+
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = (void *)buf;
+    iov.iov_len = len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+    c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &pass_fd, sizeof(pass_fd));
+    return sendmsg(sock, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
+static int ac_worker_send_packet(int sock, const void *buf, size_t len,
+                                 int pass_fd, const struct timespec *start,
+                                 uint32_t deadline_ms)
 {
     for (;;) {
         int remaining = ac_worker_remaining_ms(start, deadline_ms);
@@ -698,7 +727,9 @@ int ac_worker_send(int sock, const void *buf, size_t len,
             errno = ETIMEDOUT;
             return -1;
         }
-        n = send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        n = pass_fd < 0
+                ? send(sock, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT)
+                : ac_worker_sendmsg_fd(sock, buf, len, pass_fd);
         if (n == (ssize_t)len) {
             /* Resumed after the deadline between the clock check and
              * send(): a full packet still transferred is not a timely
@@ -718,6 +749,22 @@ int ac_worker_send(int sock, const void *buf, size_t len,
             errno = EIO;    /* short packet: stream alignment lost */
         return -1;
     }
+}
+
+int ac_worker_send(int sock, const void *buf, size_t len,
+                   const struct timespec *start, uint32_t deadline_ms)
+{
+    return ac_worker_send_packet(sock, buf, len, -1, start, deadline_ms);
+}
+
+int ac_worker_send_fd(int sock, const void *buf, size_t len, int pass_fd,
+                      const struct timespec *start, uint32_t deadline_ms)
+{
+    if (pass_fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    return ac_worker_send_packet(sock, buf, len, pass_fd, start, deadline_ms);
 }
 
 int ac_worker_recv(int sock, void *buf, size_t len,
@@ -780,4 +827,61 @@ int ac_worker_recv(int sock, void *buf, size_t len,
         errno = (n > (ssize_t)len) ? EMSGSIZE : EIO;
         return -1;
     }
+}
+
+ssize_t ac_worker_recv_fd(int sock, void *buf, size_t len, int *fd_out)
+{
+    union {
+        char buf[CMSG_SPACE(sizeof(int) * 4)];
+        struct cmsghdr align;
+    } ctrl;
+    struct msghdr msg;
+    struct iovec iov;
+    struct cmsghdr *c;
+    int got = -1, extra = 0;
+    ssize_t n;
+
+    *fd_out = -1;
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = buf;
+    iov.iov_len = len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+    do
+        n = recvmsg(sock, &msg, MSG_TRUNC | MSG_CMSG_CLOEXEC);
+    while (n < 0 && errno == EINTR);
+    if (n < 0)
+        return -1;
+    for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        size_t nfds, k;
+
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+            c->cmsg_len < CMSG_LEN(0)) {
+            extra = 1;
+            continue;
+        }
+        nfds = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (k = 0; k < nfds; k++) {
+            int fd;
+
+            memcpy(&fd, CMSG_DATA(c) + k * sizeof(int), sizeof(fd));
+            if (got < 0 && !extra) {
+                got = fd;
+            } else {
+                extra = 1;
+                (void)close(fd);
+            }
+        }
+    }
+    if (extra || got < 0 || (msg.msg_flags & MSG_CTRUNC)) {
+        if (got >= 0)
+            (void)close(got);
+        errno = EPROTO;
+        return -1;
+    }
+    *fd_out = got;
+    return n;
 }

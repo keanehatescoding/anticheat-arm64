@@ -18,8 +18,8 @@
  * small table of abandoned workers swept before every fork), and
  * deadline-bounded SEQPACKET send/receive.  Each parser supplies its
  * own hidden subcommand, wire format, reply validation and syscall
- * allowlist; the Vulkan manifest worker in anticheat_daemon.c
- * (ac_vklayer_*) is the first user.
+ * allowlist: see the Vulkan manifest worker (ac_vklayer_*) and the ELF
+ * symbol worker (ac_elf_*) in anticheat_daemon.c.
  *
  * The seccomp filter supports arm64, and x86-64 so that the tests also run
  * on the CI host. Elsewhere installing it fails, and no worker runs.
@@ -78,6 +78,9 @@ int ac_worker_stale_slot_free(void);
 int ac_worker_remaining_ms(const struct timespec *start, uint32_t deadline_ms);
 int ac_worker_send(int sock, const void *buf, size_t len,
                    const struct timespec *start, uint32_t deadline_ms);
+/* The same, with the descriptor pass_fd attached. */
+int ac_worker_send_fd(int sock, const void *buf, size_t len, int pass_fd,
+                      const struct timespec *start, uint32_t deadline_ms);
 int ac_worker_recv(int sock, void *buf, size_t len,
                    const struct timespec *start, uint32_t deadline_ms);
 
@@ -93,6 +96,10 @@ _Noreturn void ac_worker_exec(int exe_fd, int sock_fd, const char *worker_cmd);
 /* Worker entry gate: 1 only if sock_fd is 3, an AF_UNIX SOCK_SEQPACKET
  * socket, and the only open fd.  Call before installing seccomp. */
 int ac_worker_fd_valid(int sock_fd);
+/* Wait for one packet with exactly one descriptor attached. Returns the
+ * packet's true length, which may be more than `len`, and the descriptor in
+ * *fd_out; or -1, with every descriptor that did arrive closed. */
+ssize_t ac_worker_recv_fd(int sock, void *buf, size_t len, int *fd_out);
 /* Install a kill-process seccomp filter allowing only `allowed` (arm64 and
  * x86-64; returns -1 elsewhere or when allowed_count exceeds
  * AC_WORKER_SECCOMP_MAX_SYSCALLS). */
