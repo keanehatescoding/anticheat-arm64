@@ -8,6 +8,8 @@ addFilter("spelling-error")
 addFilter("hypranticheat.aarch64: E: missing-dependency-to-logrotate")
 addFilter("hypranticheat.aarch64: E: logrotate-log-dir-not-packaged /var/log")
 addFilter("hypranticheat.aarch64: E: incoherent-logrotate-file /etc/logrotate.d/anticheat")
+# Execute-only for other users: see the install target in the Makefile
+addFilter("hypranticheat.aarch64: E: (non-standard-executable-perm|non-readable) /usr/bin/anticheat 711")
 # The server's bearer keys
 addFilter("hypranticheat-server.noarch: E: non-standard-dir-perm /etc/anticheat 750")
 addFilter("hypranticheat-server.noarch: E: non-readable /etc/anticheat/ac_server.env 600")

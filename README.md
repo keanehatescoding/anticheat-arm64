@@ -392,7 +392,8 @@ manifest directories, which is how an attacker's own layer becomes
 discoverable at all) — both share one internal primitive
 (`ac_read_environ_vars()`) that reads `environ` once and checks every
 candidate name in the same pass, rather than reopening the file per
-variable.
+variable. The daemon only opens the file; a separate process without
+privileges reads and parses it (see `AC_PRIVSEP` below).
 
 `environ` is read from `/proc/<pid>/environ` rather than from anything
 the process reports about itself: that is the initial environment block
@@ -485,9 +486,9 @@ is only there escaped or in another case (`"Name"`), the manifest is skipped.
 Of several layers in one file only one is reported, and its name and path can
 come from different layers.
 
-**Manifests and library symbols are parsed in a separate process that has no
-privileges.** The target chooses what is in a manifest, so the daemon only
-finds and reads the files. The parsing happens in a short-lived copy of the daemon that runs as
+**Manifests, library symbols and environments are parsed in a separate
+process that has no privileges.** The target chooses what is in them. For
+manifests, the daemon only finds and reads the files. The parsing happens in a short-lived copy of the daemon that runs as
 uid 65534 (`nobody`) with no capabilities, no environment and no open file
 but its socket, and with a seccomp filter that allows three system calls:
 receive, write and exit. It ends itself after a second, handles up to 64
@@ -500,17 +501,31 @@ and answers with the symbol's offset and size. Its filter also allows reading
 from an open file at an offset and managing its own memory, which is limited
 to 256 MiB.
 
-`AC_PRIVSEP` in the daemon's environment controls both:
+A target's `environ` is read in the same way, in a process with the same
+filter that is given the open file and returns only the variables asked for.
+An environment can hold secrets, so the daemon first checks that no other
+program running as uid 65534 could look into that process while it starts.
+Either of these prevents it:
+
+- the daemon's file isn't readable by other users, as `make install` and the
+  packages install it (mode `0711`), and `fs.suid_dumpable` is 0 or 2;
+- `kernel.yama.ptrace_scope` is 1 or more.
+
+Without both, for example when running `./anticheat` from a build directory on
+a system without Yama, `auto` reads the environment in the daemon itself and
+logs a warning, and with `required` these checks are inconclusive.
+
+`AC_PRIVSEP` in the daemon's environment controls all three:
 
 | `AC_PRIVSEP` | |
 |---|---|
 | `auto` (default) | Use the separate process. If it doesn't work on this system when first tried, log a warning and parse in the daemon itself. Once it has worked, later failures never cause that. |
-| `required` | Never parse in the daemon itself: without the separate process, both checks are inconclusive. |
+| `required` | Never parse in the daemon itself: without the separate process, the checks that need it are inconclusive. |
 | `off` | Always parse in the daemon itself. |
 
 The daemon logs which one applies when it starts, and
-`scan --check-implicit-layers` and `scan --check-hooks` print it. The
-target's `environ` is still parsed in the daemon.
+`scan` prints it for `--check-implicit-layers`, `--check-hooks`,
+`--check-preload` and `--check-vklayers`.
 `test/privsep_test.sh` checks the restrictions as real root.
 
 **A small, explicitly non-exhaustive allowlist** of common legitimate

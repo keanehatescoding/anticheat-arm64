@@ -522,9 +522,14 @@ clean:
 	@if [ -d "$(KDIR)" ]; then $(MAKE) -C "$(KDIR)" M="$(PWD)" clean; fi
 	rm -f anticheat test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/ptracer_nominate_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/ac_report_cooldown_test test/daemon_limits_test test/daemon_reporting_test test/integrity_scan_test test/implicit_layer_baseline_test test/implicit_layer_scan_test test/privsep_test test/environ_read_test test/compat_ioctl_layout_test
 
+# 0711, not 0755: when a process cannot read the file it runs, execve sets
+# its dumpable flag to fs.suid_dumpable instead of 1. The restricted parser
+# processes re-exec this binary as uid 65534, so with that sysctl at 0 (the
+# kernel's default) or 2, no other unprivileged process of that uid can attach
+# to one while it starts. With it at 1 the mode does not help (#180).
 install: all
 	@if [ -z "$(DESTDIR)" ] && [ "$$(id -u)" -ne 0 ]; then echo "error: 'make install' writes to /usr/local and /lib/modules -- run as root, or set DESTDIR= for a staged/packaging install"; exit 1; fi
-	install -D -m 0755 anticheat "$(DESTDIR)/usr/local/sbin/anticheat"
+	install -D -m 0711 anticheat "$(DESTDIR)/usr/local/sbin/anticheat"
 	install -D -m 0644 anticheat.ko "$(DESTDIR)/lib/modules/$(KVER)/extra/anticheat.ko"
 	install -d -m 0755 "$(DESTDIR)/var/lib/anticheat/baselines"
 	# The packaged unit runs /usr/bin/anticheat; this install puts the
@@ -569,7 +574,7 @@ uninstall:
 # instead of your home. Only the later `insmod` step needs root.
 install-deck: all
 	@if [ "$$(id -u)" -eq 0 ]; then echo "warning: running install-deck as root installs under $(DECK_PREFIX) -- under sudo this is root's HOME, not yours; run as your own user instead unless that is what you want"; fi
-	install -D -m 0755 anticheat "$(DECK_PREFIX)/bin/anticheat"
+	install -D -m 0711 anticheat "$(DECK_PREFIX)/bin/anticheat"
 	install -D -m 0644 anticheat.ko "$(DECK_PREFIX)/anticheat.ko"
 	install -d -m 0755 "$(DECK_PREFIX)/baselines"
 	@echo "installed under $(DECK_PREFIX)"
