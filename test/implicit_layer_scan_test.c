@@ -27,6 +27,8 @@
  *    a reason.
  *  - a manifest can't make us look up another disable variable than the
  *    loader does, which would hide its layer.
+ *  - every layer in a manifest is found, and member names the loader reads
+ *    but we can't make the scan inconclusive.
  *  - XDG variables are split and joined as the loader does it: a .json
  *    entry is a manifest, and a path that gets too long is not cut short.
  *
@@ -476,16 +478,16 @@ static void test_disable_variable(void)
         { "a manifest cut short", "{\"layer\":{" T_LAYER "," T_DIS("SET") "}",
           NULL },
     };
-    struct ac_implicit_layer l;
+    struct ac_manifest_layers m;
+    const struct ac_implicit_layer *l = &m.layer[0];
     char msg[128], nul[256];
     size_t i, n;
-    int found;
 
     for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
-        found = ac_parse_layer_manifest(t[i].json, strlen(t[i].json), &l);
+        ac_parse_layer_manifest(t[i].json, strlen(t[i].json), &m);
         snprintf(msg, sizeof(msg), "disable variable %s: %s",
                  t[i].honoured ? "honoured" : "ignored", t[i].what);
-        CHECK(found && strcmp(l.disable_env,
+        CHECK(m.count && strcmp(l->disable_env,
                               t[i].honoured ? t[i].honoured : "") == 0, msg);
     }
     /* The loader's whitespace includes bytes that isspace() doesn't. */
@@ -494,18 +496,98 @@ static void test_disable_variable(void)
     /* The same around the fields of a manifest that isn't plain. */
     static const char ctrl_odd[] = "{\"layer\":{\"name\"\001:\002\"VK_LAYER_T\","
         "\"library_path\"\003:\004\"/t.so\"," T_DIS("X\\u0041") "}}";
-    found = ac_parse_layer_manifest(ctrl, sizeof(ctrl) - 1, &l);
-    CHECK(found && strcmp(l.disable_env, "OFF") == 0,
+    ac_parse_layer_manifest(ctrl, sizeof(ctrl) - 1, &m);
+    CHECK(m.count && strcmp(l->disable_env, "OFF") == 0,
           "disable variable honoured: control characters between tokens");
-    found = ac_parse_layer_manifest(ctrl_odd, sizeof(ctrl_odd) - 1, &l);
-    CHECK(found && strcmp(l.name, "VK_LAYER_T") == 0 &&
-          strcmp(l.library_path, "/t.so") == 0 && !l.disable_env[0],
+    ac_parse_layer_manifest(ctrl_odd, sizeof(ctrl_odd) - 1, &m);
+    CHECK(m.count && strcmp(l->name, "VK_LAYER_T") == 0 &&
+          strcmp(l->library_path, "/t.so") == 0 && !l->disable_env[0],
           "control characters don't hide the layer of an unusual manifest");
     n = (size_t)snprintf(nul, sizeof(nul), "{\"layer\":{" T_LAYER ","
                          T_DIS("SET") "}} ");
     nul[n - 1] = '\0';
-    found = ac_parse_layer_manifest(nul, n, &l);
-    CHECK(found && !l.disable_env[0], "disable variable ignored: a NUL byte");
+    ac_parse_layer_manifest(nul, n, &m);
+    CHECK(m.count && !l->disable_env[0], "disable variable ignored: a NUL byte");
+}
+
+#define T_L(n)       "{\"name\":\"" n "\",\"library_path\":\"/" n ".so\"}"
+#define T_LD(n, v)   "{\"name\":\"" n "\",\"library_path\":\"/" n ".so\"," \
+                     T_DIS(v) "}"
+#define T_V(v)       "\"file_format_version\":\"" v "\","
+
+/* `want` is each layer's name, with ":" and its disable variable if that
+ * counts, and "?" at the end if there may be more. */
+static void test_manifest_layers(void)
+{
+    static const struct {
+        const char *what, *json, *want;
+    } t[] = {
+        { "two in an array", "{" T_V("1.0.1") "\"layers\":[" T_L("A") ","
+          T_L("B") "]}", "A B " },
+        { "each with its own disable variable", "{" T_V("1.0.1") "\"layers\":["
+          T_LD("A", "X") "," T_L("B") "," T_LD("C", "Y") "]}", "A:X B C:Y " },
+        { "an odd one among them", "{\"layers\":[" T_LD("A", "X") ",{\"NAME\":"
+          "\"B\",\"library_path\":\"/B.so\"}]}", "A B " },
+        { "members after \"layer\"", "{" T_V("1.0.0") "\"layer\":"
+          T_LD("A", "X") ",\"x\":" T_L("B") ",\"layer\":" T_L("C") "}",
+          "A B C " },
+        { "\"layers\" that is an object", "{\"layers\":{\"x\":" T_L("A")
+          ",\"y\":" T_L("B") "}}", "A B " },
+        { "\"Layers\" and \"LAYER\"", "{\"Layers\":[" T_L("A") "],\"LAYER\":"
+          T_L("B") "}", "A B " },
+        { "members in another case", "{\"layer\":{\"NAME\":\"A\","
+          "\"Library_Path\":\"/A.so\"}}", "A " },
+        { "the first of repeated members", "{\"layer\":{\"Name\":\"A\",\"name\":"
+          "\"B\",\"LIBRARY_PATH\":\"/A.so\",\"library_path\":\"/B.so\"}}",
+          "A " },
+        { "names and paths from the same layer", "{\"layers\":[{\"name\":\"A\"},"
+          "{\"library_path\":\"/B.so\"}," T_L("C") "]}", "C " },
+        { "names outside the layer", "{\"name\":\"A\",\"layer\":{\"functions\":"
+          "{\"name\":\"B\",\"library_path\":\"/B.so\"},\"name\":\"C\","
+          "\"library_path\":\"/C.so\"}}", "C " },
+        { "after a byte order mark", "\xEF\xBB\xBF{\"layer\":" T_L("A") "}",
+          "A " },
+        { "an escaped \"name\"", "{\"layer\":{\"n\\u0061me\":\"A\","
+          "\"library_path\":\"/A.so\"}}", "?" },
+        { "an escaped \"library_path\"", "{\"layers\":[" T_L("A") ",{\"name\":"
+          "\"B\",\"librar\\u0079_path\":\"/B.so\"}]}", "A ?" },
+        { "an escaped \"layers\"", "{\"l\\u0061yers\":[" T_L("A") "]}", "?" },
+        { "an escape elsewhere", "{\"layer\":{\"functions\":{\"\\u0061\":\"b\"},"
+          "\"description\":\"\\u0061\",\"name\":\"A\",\"library_path\":"
+          "\"/A.so\"}}", "A " },
+        { "as many as fit", "{\"layers\":[" T_L("1") "," T_L("2") "," T_L("3")
+          "," T_L("4") "," T_L("5") "," T_L("6") "," T_L("7") "," T_L("8")
+          "]}", "1 2 3 4 5 6 7 8 " },
+        { "one more", "{\"layers\":[" T_L("1") "," T_L("2") "," T_L("3")
+          "," T_L("4") "," T_L("5") "," T_L("6") "," T_L("7") "," T_L("8")
+          "," T_L("9") "]}", "1 2 3 4 5 6 7 8 ?" },
+        { "none in a driver's manifest", "{\"ICD\":{\"library_path\":"
+          "\"/d.so\",\"api_version\":\"1.4.0\"}}", "" },
+        { "none in other files", "[1, \"name\", {}]", "" },
+    };
+    struct ac_manifest_layers m;
+    char got[AC_MANIFEST_MAX_LAYERS * 64 + 2], msg[128], lib[64];
+    size_t i, j, off;
+    int libs;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        ac_parse_layer_manifest(t[i].json, strlen(t[i].json), &m);
+        got[0] = '\0';
+        for (j = 0, off = 0, libs = 1; j < m.count; j++) {
+            const struct ac_implicit_layer *l = &m.layer[j];
+
+            off += (size_t)snprintf(got + off, sizeof(got) - off,
+                                    "%.20s%s%.20s ", l->name,
+                                    l->disable_env[0] ? ":" : "",
+                                    l->disable_env);
+            snprintf(lib, sizeof(lib), "/%.20s.so", l->name);
+            libs &= strcmp(l->library_path, lib) == 0;
+        }
+        if (m.unread)
+            snprintf(got + off, sizeof(got) - off, "?");
+        snprintf(msg, sizeof(msg), "layers in a manifest: %s", t[i].what);
+        CHECK(libs && strcmp(got, t[i].want) == 0, msg);
+    }
 }
 
 int main(void)
@@ -565,6 +647,7 @@ int main(void)
 
     /* --- Which disable variable counts. --- */
     test_disable_variable();
+    test_manifest_layers();
     {
         char dir[PATH_MAX], path[PATH_MAX];
         FILE *f;
@@ -587,6 +670,31 @@ int main(void)
                             : "a layer the target disabled is not reported");
         }
         CHECK(i == 2, "disable variable fixtures");
+
+        /* Two layers in one file, the first disabled, then an escape. */
+        for (i = 0; i < 2; i++) {
+            char *envp[] = { env_home, env_add, "OFF=1", NULL };
+
+            f = fopen(path, "w");
+            if (!f)
+                break;
+            fprintf(f, "{\"layers\":[" T_LD("A", "OFF") "," T_L("B") ",{"
+                       "\"%s\":\"C\",\"library_path\":\"/C.so\"}]}",
+                    i ? "n\\u0061me" : "name");
+            fclose(f);
+            n = scan_child(envp, layers);
+            if (i == 0)
+                CHECK(n == 2 && has_layer(layers, n, "B") &&
+                      has_layer(layers, n, "C"),
+                      "every active layer of a manifest is reported");
+            else
+                CHECK(n == -1 && g_implicit_scan_partial >= 1 &&
+                      has_layer(layers, (int)g_implicit_scan_partial, "B") &&
+                      strstr(g_implicit_scan_why, "escaped") != NULL,
+                      "an escaped member name is inconclusive, and the other "
+                      "layers are still reported");
+        }
+        CHECK(i == 2, "several-layer fixtures");
     }
 
     /* --- ELOOP entry before a real layer directory. --- */
@@ -635,7 +743,7 @@ int main(void)
         n = scan_child(envp, layers);
         CHECK(n == -1, "manifest overflow makes the scan inconclusive, not "
                        "silently truncated");
-        CHECK(n == -1 && strstr(g_implicit_scan_why, "manifests") != NULL,
+        CHECK(n == -1 && strstr(g_implicit_scan_why, "can hold") != NULL,
               "manifest overflow reports a reason");
     }
 
@@ -655,7 +763,7 @@ int main(void)
         g_implicit_scan_why = "";
         ac_scan_implicit_layer_file(&t, -1, path, &s);
         CHECK(s.stop && s.count == AC_MAX_IMPLICIT_LAYERS &&
-              strstr(g_implicit_scan_why, "manifests") != NULL,
+              strstr(g_implicit_scan_why, "can hold") != NULL,
               "a manifest past a full table stops the scan");
         CHECK(read(ino, ev, sizeof(ev)) < 0 && errno == EAGAIN,
               "without being opened");

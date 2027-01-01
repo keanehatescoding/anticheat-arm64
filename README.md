@@ -468,22 +468,24 @@ only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
 the same directory don't crash or hang the check, they're just skipped.
 
+**Every layer in a manifest is checked.** The Vulkan loader takes each element
+of a `layers` array for a layer, and in files of version 1.0.0 also the members
+after `layer`. It ignores case in member names and uses the first match. The
+daemon does the same, and doesn't look at the version: it may report a layer
+that the loader skips, but not the reverse. It doesn't decode JSON escapes in
+member names, which no ordinary manifest has, and it holds up to 8 layers for
+each file. If a manifest has an escaped name where it matters, or more layers,
+the scan is inconclusive, and the layers it did find are still reported.
+
 **A `disable_environment` only counts if it can't be misread.** It hides a
 layer from the report, so a manifest could be written to make the daemon see
-a different variable than the Vulkan loader does. The daemon honours it only
-in a manifest with exactly one layer and no other object beside it. The
-members it uses (`layer` or `layers`, `name`, `library_path`,
-`disable_environment`) may not be repeated or spelled in another case, no
-member name may contain JSON escapes, and the values it uses may not contain
-escapes or be longer than 255 bytes. In any other manifest it is ignored, and
-the layer is reported even if the process has disabled it.
-
-Some manifests that the loader accepts still give a missing or wrong entry.
-When a manifest breaks the rules above, `name` and `library_path` are each
-taken from the first place in the file that has that exact spelling. If either
-is only there escaped or in another case (`"Name"`), the manifest is skipped.
-Of several layers in one file only one is reported, and its name and path can
-come from different layers.
+a different variable than the Vulkan loader does. The daemon ignores it in
+every layer of a manifest that has an object beside its `layer` or `layers`, or
+that repeats one of the members it uses (`layer` or `layers`, `name`,
+`library_path`, `disable_environment`), or spells one in another case or with
+escapes. It also ignores it in a layer where one of the values it uses contains
+escapes or is longer than 255 bytes. Such a layer is reported even if the
+process has disabled it.
 
 **Manifests, library symbols and environments are parsed in a separate
 process that has no privileges.** The target chooses what is in them. For
@@ -491,7 +493,7 @@ manifests, the daemon only finds and reads the files. The parsing happens in a s
 uid 65534 (`nobody`) with no capabilities, no environment and no open file
 but its socket, and with a seccomp filter that allows three system calls:
 receive, write and exit. It ends itself after a second, handles up to 64
-manifests, and returns only fixed-size strings, which the daemon checks. A
+manifests, and returns only fixed-size strings and counts, which the daemon checks. A
 manifest that breaks the parser makes that scan inconclusive.
 
 The render-hook check finds its symbols in the same kind of process, one for
