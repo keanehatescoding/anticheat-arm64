@@ -1464,7 +1464,7 @@ static int elf_file(const void *buf, size_t len, off_t size)
  * closes. */
 static int elf_agree(int fd, const char *symbol, int want)
 {
-    struct ac_elf_loc loc1 = { 0, 0, 0 }, loc2 = { 0, 0, 0 };
+    struct ac_elf_loc loc1 = { 0 }, loc2 = { 0 };
     uint64_t size1 = 0, size2 = 0;
     int here, there;
 
@@ -1489,7 +1489,7 @@ static int elf_agree(int fd, const char *symbol, int want)
 /* Where a symbol's code is in the file, by the program headers. */
 static void test_elf_translation(void)
 {
-    struct ac_elf_loc loc = { 0, 0, 0 };
+    struct ac_elf_loc loc = { 0 };
     struct tiny_elf e;
     uint64_t size = 0;
     int fd;
@@ -1500,6 +1500,12 @@ static void test_elf_translation(void)
           loc.file_off == ELF_SYM_OFF && loc.seg_off == ELF_TEXT_OFF &&
           loc.seg_end == ELF_TEXT_OFF + ELF_TEXT_LEN && size == 17,
           "a symbol's address is translated to its place in the file");
+    CHECK(loc.nloads == 2 && loc.load[0].off == 0 &&
+          loc.load[0].end == ELF_TEXT_OFF &&
+          loc.load[0].shift == (uint64_t)ELF_TEXT_OFF - ELF_TEXT_ADDR &&
+          loc.load[1].off == ELF_TEXT_OFF && loc.load[1].shift == 0 &&
+          loc.load[1].end == ELF_TEXT_OFF + ELF_TEXT_LEN,
+          "and its segments are listed, with their distance from its own");
     close(fd);
 
     e.ph[1].p_flags = PF_R;
@@ -1524,6 +1530,26 @@ static void test_elf_translation(void)
     e.eh.e_phnum = AC_ELF_MAX_PHNUM + 1;
     CHECK(elf_agree(elf_file(&e, sizeof(e), 1 << 20), ELF_SYMBOL, -1),
           "nor one in a file with too many");
+
+    /* One segment for the code and the rest for data. */
+    {
+        struct {
+            struct tiny_elf e;
+            Elf64_Phdr ph[AC_ELF_MAX_LOADS + 1];
+        } many;
+        int i;
+
+        tiny_elf_init(&many.e);
+        many.e.eh.e_phoff = sizeof(many.e);
+        for (i = 0; i <= AC_ELF_MAX_LOADS; i++)
+            many.ph[i] = many.e.ph[i == 0];
+        many.e.eh.e_phnum = AC_ELF_MAX_LOADS;
+        CHECK(elf_agree(elf_file(&many, sizeof(many), 0), ELF_SYMBOL, 0),
+              "one in a file with as many loaded segments as fit is found");
+        many.e.eh.e_phnum++;
+        CHECK(elf_agree(elf_file(&many, sizeof(many), 0), ELF_SYMBOL, -1),
+              "but not with one more");
+    }
 }
 
 static void test_elf_lookups(void)
@@ -1670,6 +1696,11 @@ static void test_elf_requests(void)
     close(fd);
 }
 
+/* A symbol in the only segment of its file. */
+#define ELF_LOC(at, from, to) \
+    { .file_off = (at), .seg_off = (from), .seg_end = (to), .nloads = 1, \
+      .load = { { .off = (from), .end = (to) } } }
+
 static void test_elf_fake_peers(void)
 {
     static const struct {
@@ -1679,34 +1710,50 @@ static void test_elf_fake_peers(void)
         int want;
     } peers[] = {
         { "control: an ELF peer that follows the protocol is believed",
-          { AC_ELF_WIRE_MAGIC, 1, { 5, 4, 7 }, 6 }, sizeof(struct ac_elf_reply), 0 },
+          { AC_ELF_WIRE_MAGIC, 1, ELF_LOC(5, 4, 7), 6 }, sizeof(struct ac_elf_reply), 0 },
         { "and when it found nothing",
-          { AC_ELF_WIRE_MAGIC, 0, { 0, 0, 0 }, 0 }, sizeof(struct ac_elf_reply), -1 },
-        { "one that exits is a failure", { 0, 0, { 0, 0, 0 }, 0 }, 0, -2 },
+          { AC_ELF_WIRE_MAGIC, 0, { 0 }, 0 }, sizeof(struct ac_elf_reply), -1 },
+        { "one that exits is a failure", { 0, 0, { 0 }, 0 }, 0, -2 },
         { "a short ELF reply is refused",
-          { AC_ELF_WIRE_MAGIC, 1, { 5, 4, 7 }, 6 }, sizeof(struct ac_elf_reply) - 1, -2 },
+          { AC_ELF_WIRE_MAGIC, 1, ELF_LOC(5, 4, 7), 6 }, sizeof(struct ac_elf_reply) - 1, -2 },
         { "an oversized one is refused",
-          { AC_ELF_WIRE_MAGIC, 1, { 5, 4, 7 }, 6 }, sizeof(struct ac_elf_reply) + 1, -2 },
+          { AC_ELF_WIRE_MAGIC, 1, ELF_LOC(5, 4, 7), 6 }, sizeof(struct ac_elf_reply) + 1, -2 },
         { "another magic is refused",
-          { AC_ELF_WIRE_MAGIC + 1, 1, { 5, 4, 7 }, 6 }, sizeof(struct ac_elf_reply), -2 },
+          { AC_ELF_WIRE_MAGIC + 1, 1, ELF_LOC(5, 4, 7), 6 }, sizeof(struct ac_elf_reply), -2 },
         { "an unknown status is refused",
-          { AC_ELF_WIRE_MAGIC, 2, { 5, 4, 7 }, 6 }, sizeof(struct ac_elf_reply), -2 },
+          { AC_ELF_WIRE_MAGIC, 2, ELF_LOC(5, 4, 7), 6 }, sizeof(struct ac_elf_reply), -2 },
         { "an offset in a \"not found\" reply is refused",
-          { AC_ELF_WIRE_MAGIC, 0, { 5, 0, 0 }, 0 }, sizeof(struct ac_elf_reply), -2 },
+          { AC_ELF_WIRE_MAGIC, 0, { .file_off = 5 }, 0 }, sizeof(struct ac_elf_reply), -2 },
         { "segment bounds in one are refused",
-          { AC_ELF_WIRE_MAGIC, 0, { 0, 0, 7 }, 0 },
+          { AC_ELF_WIRE_MAGIC, 0, { .seg_end = 7 }, 0 },
           sizeof(struct ac_elf_reply), -2 },
         { "a found symbol before its segment is refused",
-          { AC_ELF_WIRE_MAGIC, 1, { 3, 4, 7 }, 6 },
+          { AC_ELF_WIRE_MAGIC, 1, ELF_LOC(3, 4, 7), 6 },
           sizeof(struct ac_elf_reply), -2 },
         { "and one at the segment's end",
-          { AC_ELF_WIRE_MAGIC, 1, { 7, 4, 7 }, 6 },
+          { AC_ELF_WIRE_MAGIC, 1, ELF_LOC(7, 4, 7), 6 },
+          sizeof(struct ac_elf_reply), -2 },
+        { "a list of segments without the symbol's is refused",
+          { AC_ELF_WIRE_MAGIC, 1,
+            { 5, 4, 7, 1, { { .off = 4, .end = 8 } } }, 6 },
+          sizeof(struct ac_elf_reply), -2 },
+        { "so is one that has it somewhere else",
+          { AC_ELF_WIRE_MAGIC, 1,
+            { 5, 4, 7, 1, { { .off = 4, .end = 7, .shift = 1 } } }, 6 },
+          sizeof(struct ac_elf_reply), -2 },
+        { "an empty segment",
+          { AC_ELF_WIRE_MAGIC, 1,
+            { 5, 4, 7, 2, { { .off = 4, .end = 7 }, { .off = 9, .end = 9 } } },
+            6 }, sizeof(struct ac_elf_reply), -2 },
+        { "and more segments than fit",
+          { AC_ELF_WIRE_MAGIC, 1,
+            { 5, 4, 7, AC_ELF_MAX_LOADS + 1, { { .off = 4, .end = 7 } } }, 6 },
           sizeof(struct ac_elf_reply), -2 },
     };
     size_t i;
 
     for (i = 0; i < sizeof(peers) / sizeof(peers[0]); i++) {
-        struct ac_elf_loc loc = { 0, 0, 0 };
+        struct ac_elf_loc loc = { 0 };
         uint64_t size = 0;
         int sv[2], rc = -99;
         pid_t pid;
@@ -1738,8 +1785,8 @@ static void test_elf_fake_peers(void)
         close(sv[0]);
         CHECK(rc == peers[i].want &&
               (rc == 0 ? loc.file_off == 5 && loc.seg_off == 4 &&
-                         loc.seg_end == 7 && size == 6
-                       : !loc.file_off && !loc.seg_end && !size),
+                         loc.seg_end == 7 && loc.nloads == 1 && size == 6
+                       : !loc.file_off && !loc.nloads && !loc.seg_end && !size),
               peers[i].what);
     }
 }
@@ -1863,6 +1910,14 @@ static int test_ioctl(int fd, unsigned long req, void *arg)
 #define HOOK_DELETED    0x0100          /* the file is unlinked */
 #define HOOK_REPLACED   0x0200          /* its path has the patched file */
 #define HOOK_NO_WORKERS 0x0400          /* the daemon can start none */
+#define HOOK_STRAY_LEFT 0x0800          /* as HOOK_STRAY, with the text's first
+                                         * page before the other memory */
+#define HOOK_COPY_NEXT  0x1000          /* a clean executable copy on the other
+                                         * side of that memory */
+#define HOOK_HEADER     0x2000          /* the file's first segment too, in its
+                                         * place, with memory up to the text */
+#define HOOK_HEADER_OFF 0x4000          /* the same, one page too low */
+#define HOOK_ANON_START 0x8000          /* the text's first page is anonymous */
 
 static unsigned char *hook_map_text(unsigned char *at, int fd, int prot)
 {
@@ -1896,18 +1951,23 @@ static int hook_child_setup(int what, int fd, int evil_fd)
         if (!hook_map_text(area + 0x200000 + i * 0x40000, fd,
                            PROT_READ | PROT_EXEC))
             return -1;
-    if (what & HOOK_STRAY) {
-        /* The text's last page, and before it, where that page says the
-         * function is, something else. A gap before that. */
-        unsigned char *other = area + 0xd0000;
+    if (what & (HOOK_STRAY | HOOK_STRAY_LEFT)) {
+        /* One page of the text, and next to it, where that page says the
+         * function is, something else. Then a gap, or a whole copy. */
+        unsigned char *other = area + 0x100000;
+        int left = (what & HOOK_STRAY_LEFT) != 0;
 
         if (mmap(other, page, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
             return -1;
         memset(other, 0xcc, page);
-        if (mmap(other + page, page, PROT_READ | PROT_EXEC,
-                 MAP_PRIVATE | MAP_FIXED, fd,
-                 ELF_TEXT_OFF + 2 * page) == MAP_FAILED)
+        if (mmap(left ? other - page : other + page, page,
+                 PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd,
+                 ELF_TEXT_OFF + (left ? 0 : 2 * page)) == MAP_FAILED)
+            return -1;
+        if ((what & HOOK_COPY_NEXT) &&
+            !hook_map_text(left ? other + page : other - ELF_TEXT_LEN, fd,
+                           PROT_READ | PROT_EXEC))
             return -1;
     }
     if (what & HOOK_NO_LIB)
@@ -1916,6 +1976,20 @@ static int hook_child_setup(int what, int fd, int evil_fd)
     if (!text)
         return -1;
     code = text + ELF_SYM_TEXT;
+    if (what & (HOOK_HEADER | HOOK_HEADER_OFF)) {
+        /* The rest up to the text stays as it is: memory without access. */
+        unsigned char *at = text - ELF_TEXT_ADDR;
+
+        if (what & HOOK_HEADER_OFF)
+            at -= page;
+        if (mmap(at, ELF_TEXT_OFF, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd,
+                 0) == MAP_FAILED)
+            return -1;
+    }
+    if ((what & HOOK_ANON_START) &&
+        mmap(text, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+             -1, 0) == MAP_FAILED)
+        return -1;
     if (what & HOOK_ANON) {
         unsigned char *copy = malloc(page);
 
@@ -2032,10 +2106,20 @@ static void test_elf_hooks(void)
         { HOOK_STRAY, 0,
           "another page of the library next to other memory is no hook" },
         { HOOK_PATCH | HOOK_STRAY, 1, "and hides none" },
+        { HOOK_STRAY | HOOK_COPY_NEXT, 0,
+          "nor with a clean copy on that memory's other side" },
+        { HOOK_STRAY_LEFT | HOOK_COPY_NEXT, 0, "nor the other way around" },
+        { HOOK_STRAY | HOOK_COPY_NEXT | HOOK_PATCH, 1, "and they hide none" },
+        { HOOK_PATCH | HOOK_ANON | HOOK_ANON_START | HOOK_HEADER, 1,
+          "a hook is found in a hole that starts after another segment" },
+        { HOOK_PATCH | HOOK_ANON | HOOK_ANON_START | HOOK_HEADER_OFF, -1,
+          "but one that isn't in its place bounds no hole" },
         { HOOK_FLOOD, -1, "too many mappings are inconclusive" },
         { HOOK_NO_LIB, -2, "without the library it is not loaded" },
-        { HOOK_NO_LIB | HOOK_DECOY_RO | HOOK_DECOY_EVIL, -2,
-          "nor with only files that can't be it" },
+        { HOOK_NO_LIB | HOOK_DECOY_EVIL, -2,
+          "nor with only a file that can't be it" },
+        { HOOK_NO_LIB | HOOK_DECOY_RO, -1,
+          "without executable mappings of it there is nothing to compare" },
         { HOOK_DELETED, 0, "an unlinked library is checked" },
         { HOOK_PATCH | HOOK_DELETED, 1, "and a hook in it found" },
         { HOOK_REPLACED, 0, "a file put in its place is not read" },

@@ -1216,14 +1216,27 @@ static int baseline_save_record(const char *blpath, unsigned long long inode,
 #define AC_ELF_MAX_STRTAB   (4 * 1024 * 1024)
 #define AC_ELF_MAX_SYMS     500000
 #define AC_ELF_MAX_PHNUM    256            /* generous; real .so files have <15 */
+#define AC_ELF_MAX_LOADS    16             /* generous; real .so files have <8 */
 
 /* Where a symbol's bytes live in its library file: file_off is the
  * symbol itself, [seg_off, seg_end) the file-backed extent of the
- * executable PT_LOAD containing it. */
+ * executable PT_LOAD containing it. load[] has every file-backed
+ * PT_LOAD, that one included: a load puts each at a fixed distance from
+ * the others, so they say where else the same load has the file mapped.
+ * `shift` is how much larger the segment's vaddr-minus-file-offset is
+ * than the symbol's segment's (modulo 2^64). Unused entries are zero. */
+struct ac_elf_load {
+    uint64_t off;
+    uint64_t end;
+    uint64_t shift;
+};
+
 struct ac_elf_loc {
     uint64_t file_off;
     uint64_t seg_off;
     uint64_t seg_end;
+    uint64_t nloads;
+    struct ac_elf_load load[AC_ELF_MAX_LOADS];
 };
 
 /* Translates a symbol's st_value (a *virtual address* relative to the
@@ -1237,11 +1250,14 @@ struct ac_elf_loc {
  * to be PF_X: a "present-call" symbol that doesn't live in executable
  * code isn't something this check knows how to compare. Fills *loc.
  * Returns 0 on success, -1 if no executable PT_LOAD contains the
- * address -- inconclusive, never a mismatch. */
+ * address, or there are more than AC_ELF_MAX_LOADS -- inconclusive, never
+ * a mismatch. */
 static int elf_vaddr_to_file_off(int fd, const Elf64_Ehdr *eh, uint64_t vaddr,
                                   struct ac_elf_loc *loc)
 {
+    struct ac_elf_loc found;
     Elf64_Phdr *phdrs;
+    uint64_t delta = 0;
     size_t sz;
     unsigned int i;
     int ret = -1;
@@ -1266,12 +1282,32 @@ static int elf_vaddr_to_file_off(int fd, const Elf64_Ehdr *eh, uint64_t vaddr,
             continue;
         if (ph->p_offset > UINT64_MAX - ph->p_filesz)
             continue;
-        loc->file_off = ph->p_offset + (vaddr - ph->p_vaddr);
-        loc->seg_off = ph->p_offset;
-        loc->seg_end = ph->p_offset + ph->p_filesz;
+        memset(&found, 0, sizeof(found));
+        found.file_off = ph->p_offset + (vaddr - ph->p_vaddr);
+        found.seg_off = ph->p_offset;
+        found.seg_end = ph->p_offset + ph->p_filesz;
+        delta = ph->p_vaddr - ph->p_offset;
         ret = 0;
         break;
     }
+    for (i = 0; ret == 0 && i < eh->e_phnum; i++) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        struct ac_elf_load *l;
+
+        if (ph->p_type != PT_LOAD || ph->p_filesz == 0 ||
+            ph->p_offset > UINT64_MAX - ph->p_filesz)
+            continue;
+        if (found.nloads == AC_ELF_MAX_LOADS) {
+            ret = -1;
+            break;
+        }
+        l = &found.load[found.nloads++];
+        l->off = ph->p_offset;
+        l->end = ph->p_offset + ph->p_filesz;
+        l->shift = ph->p_vaddr - ph->p_offset - delta;
+    }
+    if (ret == 0)
+        *loc = found;
 out:
     free(phdrs);
     return ret;
@@ -1536,6 +1572,23 @@ static int load_render_reference(int pid, const struct ac_render_map *m,
     return 0;
 }
 
+/* Whether a mapping of the library's file is where a load of it with the
+ * symbol's segment at vaddr-minus-file-offset `delta` puts that part of the
+ * file. Another load, or a copy mapped by hand, has it somewhere else. */
+static int map_in_load(const struct ac_vma_info *vi, const struct ac_elf_loc *loc,
+                       unsigned long long delta)
+{
+    uint64_t i;
+
+    for (i = 0; i < loc->nloads; i++)
+        if (vi->start - vi->offset == delta + loc->load[i].shift &&
+            vi->offset < loc->load[i].end &&
+            (vi->offset >= loc->load[i].off ||
+             vi->end - vi->start > loc->load[i].off - vi->offset))
+            return 1;
+    return 0;
+}
+
 /* Decides whether `addr`, predicted from a mapping of file `id` whose
  * vaddr-minus-file-offset is `delta`, really belongs to that library
  * load -- not to unrelated memory that merely happens to sit where a
@@ -1550,8 +1603,11 @@ static int load_render_reference(int pid, const struct ac_render_map *m,
  *   - the VMA holding addr is something else (an anonymous RWX page
  *     MAP_FIXED over the symbol's page, say), but it sits in a run of
  *     contiguous VMAs bounded on *both* sides by mappings of this same
- *     file: a hole punched inside the library's own mapped span, which
- *     is what a page-replacing hook leaves behind.
+ *     file, each where this load has that part of it (map_in_load()): a
+ *     hole punched inside the library's own mapped span, which is what
+ *     a page-replacing hook leaves behind. A mapping of the file
+ *     anywhere else -- a clean copy next to the unrelated memory --
+ *     bounds nothing.
  *
  * Takes its own VMA snapshot (only reached on a mismatch, so the
  * common clean path never pays for it). A neighbour only counts as
@@ -1564,12 +1620,14 @@ static int load_render_reference(int pid, const struct ac_render_map *m,
  * as a hook, but never as "predicts nothing" either, or a failure
  * next to a clean decoy would read as clean. */
 static int render_addr_in_load(int pid, const struct ac_map_id *id,
+                               const struct ac_elf_loc *loc,
                                unsigned long long delta, unsigned long long addr)
 {
     struct ac_scan_begin b;
     unsigned long long prev_end = 0;
     /* left_ok / in_hole's right side: 1 yes, 0 no, -1 can't tell (a
-     * file VMA in the run whose identity couldn't be read). */
+     * file VMA in the run, where this load would have one, whose identity
+     * couldn't be read). */
     int left_ok = 0, right_unknown = 0, in_hole = 0, ret = -2;
     int complete;
     unsigned int v;
@@ -1602,8 +1660,9 @@ static int render_addr_in_load(int pid, const struct ac_map_id *id,
          * overlayfs the mapped (real) inode's number isn't what stat()
          * reports. Only reached on a mismatch, so the stat()s are rare.
          * -1 when it can't be read: that VMA might be this file. A
-         * non-regular file (a GPU device node) can't be. */
-        if (vi->is_file) {
+         * non-regular file (a GPU device node) can't be, and one that
+         * isn't where this load has the file doesn't matter. */
+        if (vi->is_file && map_in_load(vi, loc, delta)) {
             int idr = map_file_identity(pid, vi->start, vi->end, &vid);
 
             if (idr == 0)
@@ -1708,9 +1767,9 @@ static int compare_render_map(int pid, int memfd, const struct ac_render_map *m,
         return -1;
     if (memcmp(expected, actual, checklen) == 0)
         return 0;
-    in_load = render_addr_in_load(pid, id, delta, addr);
+    in_load = render_addr_in_load(pid, id, loc, delta, addr);
     if (in_load == 1)
-        in_load = render_addr_in_load(pid, id, delta, addr + checklen - 1);
+        in_load = render_addr_in_load(pid, id, loc, delta, addr + checklen - 1);
     if (in_load < 0)
         return -1;
     return in_load ? 1 : -2;
@@ -1718,6 +1777,8 @@ static int compare_render_map(int pid, int memfd, const struct ac_render_map *m,
 
 struct ac_lib_result {
     unsigned int n;               /* executable mappings found */
+    int not_exec;                 /* the file is also, or only, mapped
+                                   * without execute permission */
     int incomplete;               /* VMA snapshot truncated, or more than
                                    * AC_RENDER_MAX_MAPS candidates -- a
                                    * mapping may be missing from maps[] */
@@ -1763,7 +1824,7 @@ static int check_render_lib(int pid, const struct ac_lib_result *res,
     }
 
     for (i = 0; i < res->n; i++) {
-        struct ac_elf_loc loc = { 0, 0, 0 };
+        struct ac_elf_loc loc = { 0 };
         size_t checklen = 0;
         int ref_ok;
 
@@ -1872,6 +1933,7 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
 
     for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
         results[k].n = 0;
+        results[k].not_exec = 0;
         results[k].incomplete = 0;
         soname_lens[k] = strlen(AC_RENDER_APIS[k].soname);
     }
@@ -1897,7 +1959,7 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
             break;
         }
         vi = &g.vma;
-        if (!vi->is_file || !vi->path[0] || !(vi->flags & AC_VM_EXEC))
+        if (!vi->is_file || !vi->path[0])
             continue;
         base = strrchr(vi->path, '/');
         base = base ? base + 1 : vi->path;
@@ -1908,6 +1970,10 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
             if (!render_lib_name_matches(base, AC_RENDER_APIS[k].soname,
                                          soname_lens[k]))
                 continue;
+            if (!(vi->flags & AC_VM_EXEC)) {
+                res->not_exec = 1;
+                continue;
+            }
             if (res->n >= AC_RENDER_MAX_MAPS) {
                 res->incomplete = 1;
                 continue;
@@ -1936,7 +2002,9 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
  * rendering API), -1 (inconclusive), 0 (clean), or 1 (hooked); libpaths[]
  * (same length, each AC_VMA_PATH bytes) is filled on any non-(-2)
  * status. A library not found in a truncated VMA snapshot is -1, not
- * -2: its mapping may just be past the cut-off. */
+ * -2: its mapping may just be past the cut-off. So is one whose file is
+ * mapped but nowhere executable: there is no code of it to compare, which
+ * is also what replacing all of its text leaves. */
 static void render_hook_statuses_for(int pid, int *statuses,
                                       char libpaths[][AC_VMA_PATH])
 {
@@ -1955,7 +2023,8 @@ static void render_hook_statuses_for(int pid, int *statuses,
     if (find_render_lib_maps(pid, results) == 0) {
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             if (results[k].n == 0)
-                statuses[k] = results[k].incomplete ? -1 : -2;
+                statuses[k] = results[k].incomplete || results[k].not_exec
+                              ? -1 : -2;
             else
                 statuses[k] = check_render_lib(pid, &results[k],
                                                AC_RENDER_APIS[k].symbol,
@@ -4787,7 +4856,7 @@ static unsigned int ac_vklayer_worker_parse(const struct ac_manifest_buf *m,
 /* its symbol table can say anything.                                   */
 /* ------------------------------------------------------------------ */
 #define AC_ELF_WORKER_CMD "__ac_elf_worker"
-#define AC_ELF_WIRE_MAGIC 0x41434531U           /* "ACE1" */
+#define AC_ELF_WIRE_MAGIC 0x41434532U           /* "ACE2" */
 #define AC_ELF_SYMBOL_LEN 64
 /* As for manifests, but for one symbol in one library. */
 #define AC_ELF_DEADLINE_MS 900
@@ -4866,13 +4935,27 @@ static _Noreturn void ac_elf_worker_main(const char *fd_arg)
  * own read fail. */
 static int ac_elf_reply_valid(const struct ac_elf_reply *rep)
 {
+    static const struct ac_elf_loc none;
+    const struct ac_elf_loc *loc = &rep->loc;
+    int own = 0;
+    uint64_t i;
+
     if (rep->magic != AC_ELF_WIRE_MAGIC || rep->status > 1)
         return 0;
-    if (rep->status == 1)
-        return rep->loc.seg_off <= rep->loc.file_off &&
-               rep->loc.file_off < rep->loc.seg_end;
-    return rep->loc.file_off == 0 && rep->loc.seg_off == 0 &&
-           rep->loc.seg_end == 0 && rep->size == 0;
+    if (rep->status == 0)
+        return memcmp(loc, &none, sizeof(none)) == 0 && rep->size == 0;
+    if (loc->seg_off > loc->file_off || loc->file_off >= loc->seg_end ||
+        loc->nloads > AC_ELF_MAX_LOADS)
+        return 0;
+    for (i = 0; i < loc->nloads; i++) {
+        const struct ac_elf_load *l = &loc->load[i];
+
+        if (l->off >= l->end)
+            return 0;
+        own |= l->off == loc->seg_off && l->end == loc->seg_end &&
+               l->shift == 0;
+    }
+    return own;
 }
 
 /* Asks the worker at the other end of `sock`. Returns 0 (found), -1 (not

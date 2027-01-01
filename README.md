@@ -352,10 +352,12 @@ exercise the bind-mount case against a real loaded module.
 A difference only counts as a hook when its address belongs to the library:
 it is in a mapping of the same file at the same load offset (code patched in
 place), or in a hole with the library's own mappings on both sides (a page
-swapped for an anonymous copy). A stray mapping of another page of the
-library predicts the symbol in unrelated memory, and is ignored. More than 16
-executable mappings of one library make the check inconclusive, unless a hook
-is found in those.
+swapped for an anonymous copy), each where the file's program headers put it
+in that load. A stray mapping of another page of the library predicts the
+symbol in unrelated memory, and is ignored, also with a separate copy of the
+library next to that memory. More than 16 executable mappings of one library
+make the check inconclusive, unless a hook is found in those, and so does a
+library that is mapped but nowhere executable.
 `test/privsep_test.c` covers these cases without the module.
 
 `scan --check-hooks` is the on-demand, human-facing form; the same
