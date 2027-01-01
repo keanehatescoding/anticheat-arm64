@@ -451,7 +451,7 @@ if [ -n "$VK_PID" ]; then
     say "render-hook check: catches a hook past the old fixed 32-byte window"
     # The check used to compare a fixed first-32-bytes window; it now
     # compares the symbol's whole ELF-declared size instead (see
-    # compare_render_symbol()). vkQueuePresentKHR is 81 bytes on real
+    # load_render_reference()). vkQueuePresentKHR is 81 bytes on real
     # systems -- patch offset 40 is comfortably past the old window and
     # comfortably inside the real function, so this specifically proves
     # the new capability, not just that hooks at byte 0 are still caught
@@ -604,16 +604,15 @@ else
 fi
 
 say "render-hook check: resolves a target-namespaced path correctly (not the host's)"
-# Proves the /proc/<pid>/root/ fix in compare_render_symbol(): create a
-# private mount namespace where a *different* (empty) file sits at the
-# same path the daemon would naively try to open from its own (host)
-# namespace, bind-mount the real libvulkan.so.1 over that path -- but
-# only inside the new namespace. A daemon that opens the raw path string
-# gets the wrong (empty, unopenable) file and can only report
-# "inconclusive"; one that resolves through /proc/<pid>/root/ gets the
-# real library the target process actually has mapped, and reports
-# clean. This needs `unshare --mount`, so skip gracefully if that fails
-# rather than treating an unrelated environment gap as a real failure.
+# Proves load_render_reference() reads the file the target has mapped:
+# create a private mount namespace where a *different* (empty) file sits at
+# the same path the daemon would naively try to open from its own (host)
+# namespace, and bind-mount the real libvulkan.so.1 over that path, but only
+# inside the new namespace. A daemon that opens the raw path string gets the
+# wrong (empty) file and can only report "inconclusive"; one that opens the
+# mapped file itself gets the real library, and reports clean. This needs
+# `unshare --mount`, so skip gracefully if that fails rather than treating
+# an unrelated environment gap as a real failure.
 NS_DIR="$AC_TMPDIR/ac_mount_ns_test"
 make mount-ns-test >/dev/null 2>&1
 if [ -x ./test/mount_ns_probe ]; then

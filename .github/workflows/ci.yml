@@ -65,7 +65,7 @@ jobs:
       - name: Build with warnings-as-errors
         run: make CFLAGS="-O2 -Wall -Wextra -Werror" daemon mock privsep-test
       - name: Run as root
-        run: sudo ./test/privsep_test.sh
+        run: sudo AC_TEST_REQUIRE_MAP_FILES=1 ./test/privsep_test.sh
 
   # --- kernel module: compile smoke test against a pinned modern tree ---
   # The module targets kernels >= 6.12 (uses sized_strscpy, the _noprof
