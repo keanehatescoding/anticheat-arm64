@@ -14,12 +14,15 @@ AUR. See `RELEASING.md` at the repo root for the update procedure.
   logrotate snippet, and the `/var/lib/anticheat/baselines` state
   directory.
 - **`hypranticheat-dkms`** — the kernel module source, registered with
-  DKMS. `hypranticheat-dkms.install` mirrors `scripts/dkms-install.sh`'s
-  DKMS-add + Secure-Boot-MOK-signing setup as pacman `post_install`/
-  `post_upgrade`/`pre_remove` hooks, so `pacman -S`/`-U`/`-R` drive the
-  same sequence that script does manually.
+  DKMS by the pacman hooks in `hypranticheat-dkms.install`. The build and
+  Secure Boot enrollment steps are in `scripts/dkms-helper.sh`, shared with
+  the other packages and `scripts/dkms-install.sh`. pacman runs hooks
+  without a terminal, so they print the enrollment command instead of
+  prompting.
+- **`hypranticheat-server`** — the ban-pipeline report server, only needed
+  on the machine that collects reports. See "Deployment" in the main README.
 
-Split so either half can be reinstalled or rebuilt independently — the
+Split so each can be reinstalled or rebuilt independently — the
 normal reason kernel-module AUR packages are structured this way.
 
 ## `source=` references a release tarball that doesn't exist yet
@@ -34,33 +37,34 @@ the real checksum in this working copy *after* the tag (the tagged
 commit cannot contain its own tarball's checksum); `make ci`'s
 `ci-aur-check` enforces that once the tag is visible. To test
 mechanically before a real tag exists: build a local tarball with the
-same layout GitHub's archive produces —
+same layout GitHub's archive produces,
+from the root of the repository —
 
 ```sh
 git archive --format=tar --prefix=anticheat-arm64-<pkgver>/ HEAD \
     | gzip > hypranticheat-<pkgver>.tar.gz
 ```
 
-— point `source=` at it with a `file://` URL, run `updpkgsums` (computes
+— point `source=` at it with a `file://` URL (the tarball's absolute path), run `updpkgsums` in `packaging/aur` (computes
 a real checksum against the local file, same as it will against the real
-release tarball), build, and revert both `source=`/`sha256sums` before
+release tarball), build there, and revert both `source=`/`sha256sums` before
 committing — do not commit anything pointing anywhere other than the
 real upstream release tarball.
 
-## Verified locally
+The files in `packaging/` on `master` belong to the next release: between
+releases they can need sources that the last tagged tarball doesn't have
+(v0.9.0 has no `scripts/dkms-helper.sh`), and then only the local tarball
+above builds.
 
-Built and packaged successfully with `makepkg` on Arch Linux (both split
-packages, including a full run through the `git archive`-based local
-tarball test above — confirmed the extraction directory name matches a
-real GitHub archive's layout, and that `updpkgsums` computes a genuine
-checksum rather than a no-op). `namcap`-clean except expected/benign
-warnings: an intentionally-empty state directory, the private (`0700`)
-MOK key directory correctly flagged as non-world-readable/executable,
-and two informational/false-positive notes about the `-dkms` package
-having no ELF files and namcap not detecting `dkms`'s use from a shell
-script. `hypranticheat-dkms.install` is `shellcheck -s bash`-clean (no
-shebang is correct/required — pacman sources `.install` files as
-functions, it doesn't execute them). Not yet verified: an actual
-`pacman -U` install/upgrade/remove cycle (would mutate the testing
-machine's real DKMS registry and `/etc/dkms/framework.conf.d/`, so this
-needs a disposable VM/container, not the machine this was authored on).
+## Testing
+
+`scripts/packaging-smoke.sh arch` builds, lints, installs, exercises and
+removes these packages in a throwaway container (the command is at the top
+of the script). `.github/workflows/packaging.yml` runs it on every pull
+request. DKMS really builds the module there, against Arch Linux ARM's
+`linux-aarch64-headers`. It isn't signed: that kernel is built without module
+signing.
+
+Not covered, because a container can't: loading the module, enrolling a
+key in real Secure Boot firmware (a stand-in `mokutil` checks when it is
+called), and running the report server under systemd.
