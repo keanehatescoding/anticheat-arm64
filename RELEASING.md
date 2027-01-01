@@ -142,19 +142,22 @@ the same protocol" case this guards against), independent of whatever
    itself stays exactly as tagged. Never point `source=` at a local or
    alternate URL just to make the check pass.
 
-8. Update the AUR package (`PKGBUILD`) in its own repository, using the
-   same tarball checksum pinned in step 7:
+8. Publish the AUR package from its own repository. Once step 7's PR is
+   merged, copy the files from this repo, so that changes to the recipe or
+   the install script are published too:
 
    ```sh
-   # in the AUR package's own git checkout, not this repo:
-   sed -i "s/^pkgver=.*/pkgver=<VERSION>/; s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-   updpkgsums
-   makepkg --printsrcinfo > .SRCINFO
-   git commit -am "Update to v<VERSION>" && git push
+   # from this repo's root, on an up-to-date master:
+   AUR=<path-to-aur-checkout>
+   cp packaging/aur/PKGBUILD packaging/aur/.SRCINFO \
+      packaging/aur/hypranticheat-dkms.install "$AUR/" &&
+   git -C "$AUR" add PKGBUILD .SRCINFO hypranticheat-dkms.install &&
+   git -C "$AUR" commit -m "Update to v<VERSION>" &&
+   git -C "$AUR" push
    ```
 
-   (`updpkgsums` here computes the same checksum as step 7 against the
-   same immutable tarball. `pkgrel` only bumps on its own, without a
+   (These already have the version from step 2 and the checksum from
+   step 7. `pkgrel` only bumps on its own, without a
    `pkgver` change, if the *packaging* changes but upstream didn't —
    e.g. a PKGBUILD fix.)
 
