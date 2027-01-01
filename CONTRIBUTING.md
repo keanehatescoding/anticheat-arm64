@@ -118,7 +118,7 @@ That determines whether `AC_IOCTL_VERSION` needs to bump — see
     shellcheck + executable-bit + AUR metadata checks, aarch64
     cross-build).
   - `privsep` — runs `test/privsep_test.sh` as root, natively on arm64 and
-    x86-64: the restricted manifest parser process with real privileges to
+    x86-64: the restricted parser processes with real privileges to
     give up. Not part of `make ci`, which needs no root.
   - `module` — cross-builds the kernel module for ARM64 against pinned
     linux-6.12 headers, plus a sparse run and an aarch64 daemon

@@ -17,8 +17,8 @@ export LD_PRELOAD="$PWD/test/libmock_anticheat.so"
 export AC_MOCK_ROOT=1
 export AC_MOCK_STATE="/tmp/ac_mock_state_$$"
 export AC_BASELINE_DIR="/tmp/ac_baselines_$$"
-# The mock only pretends to be root, so the restricted manifest parser process
-# can't start here; test/privsep_test.sh covers it.
+# The mock only pretends to be root, so the restricted parser processes
+# can't start here; test/privsep_test.sh covers them.
 export AC_PRIVSEP=off
 
 FAIL=0
@@ -601,8 +601,8 @@ else
 fi
 rm -rf "$AC_RUNDIR"
 
-# Where manifests are parsed (#180). Without real root no restricted process
-# can start, which is what "auto" and "required" are for.
+# Where manifests and ELF symbols are parsed (#180). Without real root no
+# restricted process can start, which is what "auto" and "required" are for.
 if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
     echo "== AC_PRIVSEP without a working parser process =="
     vkdir=$(mktemp -d /tmp/ac_mock_vk_XXXXXX)
@@ -623,6 +623,15 @@ if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
         pass "required: does not parse the manifest"
     fi
     rm -rf "$vkdir"
+    # shellcheck disable=SC2329 # expect_out calls it
+    hookscan() {
+        # shellcheck disable=SC2016
+        env AC_PRIVSEP="$1" \
+            bash -c 'exec ./anticheat scan --pid $BASHPID --check-hooks'
+    }
+    expect_out "off: symbols in-process"       "symbols parsed in: this process, AC_PRIVSEP=off" hookscan off
+    expect_out "auto: symbols fall back"       "symbols parsed in: this process, as a restricted one" hookscan auto
+    expect_out "required: symbols don't"       "symbols parsed in: restricted process, required" hookscan required
 fi
 
 echo

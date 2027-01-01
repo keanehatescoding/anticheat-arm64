@@ -1,8 +1,8 @@
 /*
  * SPDX-License-Identifier: MIT OR GPL-2.0-only
  *
- * vklayer_privsep_test.c -- the restricted manifest parser process (#180),
- * tested for real. Giving up privileges needs them, so this runs as root (in
+ * privsep_test.c -- the restricted parser processes (#180), tested
+ * for real. Giving up privileges needs them, so this runs as root (in
  * CI, the `privsep` job) and is not part of `make ci`.
  *
  * The worker is a re-exec of /proc/self/exe, so here it is this binary:
@@ -11,7 +11,7 @@
  *   - a worker waiting for input has no uid, gid, capability or file
  *     descriptor of the daemon's, and its own seccomp filter;
  *   - another process of the same uid can't look into it;
- *   - a syscall outside the filter kills it;
+ *   - a syscall outside its filter kills it;
  *   - it refuses to run with anything but its socket open;
  *   - one that gets no input ends itself, and is reaped;
  *   - what it returns equals what parsing in-process returns;
@@ -19,7 +19,10 @@
  *   - whole scans go through it, and never fall back to in-process parsing
  *     once it has worked.
  *
- * Run: make vklayer-privsep-test && sudo ./test/vklayer_privsep_test
+ * The manifest parser is checked for all of these. The ELF symbol parser has
+ * the same start-up code, and is checked for what is its own.
+ *
+ * Run: make privsep-test && sudo ./test/privsep_test
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -28,8 +31,11 @@
 #include "../src/anticheat_daemon.c"
 #undef main
 
+#include <dlfcn.h>
 #include <ftw.h>
 #include <grp.h>
+#include <link.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 
 static int failures;
@@ -713,14 +719,15 @@ static void test_non_dumpable_ancestor(void)
 }
 
 /* Forbidden-syscall canary in a freshly exec'd copy of this binary:
- * hidden "__ac_vklayer_test_forbidden" mode installs the worker's
+ * hidden "__ac_test_forbidden" mode installs the worker's
  * filter, then issues the syscall.  Death must be SIGSYS. */
-static void test_forbidden_exec(long syscall_nr, const char *what)
+static void test_forbidden_exec(const char *worker, long syscall_nr,
+                                const char *what)
 {
     char nr_arg[32];
     char *const argv_copy[] = {
-        (char *)"vklayer_privsep_test", (char *)"__ac_vklayer_test_forbidden",
-        nr_arg, NULL
+        (char *)"privsep_test", (char *)"__ac_test_forbidden",
+        (char *)worker, nr_arg, NULL
     };
     char *const envp_copy[] = { NULL };
     pid_t pid;
@@ -747,6 +754,19 @@ static void test_forbidden_exec(long syscall_nr, const char *what)
     CHECK(WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGSYS, what);
 }
 
+static void test_forbidden(const char *worker)
+{
+    fprintf(stderr, "%s:\n", worker);
+    test_forbidden_exec(worker, SYS_openat, "openat kills it with SIGSYS");
+    test_forbidden_exec(worker, SYS_socket, "socket kills it with SIGSYS");
+    test_forbidden_exec(worker, SYS_execve, "execve kills it with SIGSYS");
+    test_forbidden_exec(worker, SYS_kill, "kill kills it with SIGSYS");
+#ifdef __x86_64__
+    test_forbidden_exec(worker, (long)SYS_write | __X32_SYSCALL_BIT,
+                        "an x32 call kills it with SIGSYS");
+#endif
+}
+
 /* The hidden worker subcommand must refuse to run (exit 126) unless
  * fd 3 is a SOCK_SEQPACKET socket and nothing else is open.  The
  * extra-fd case is ISOLATED: stdio and every unrelated fd are closed,
@@ -758,7 +778,7 @@ static void test_worker_entry_refusal(void)
     static const char valid_json[] =
         "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
     char *const argv_copy[] = {
-        (char *)"vklayer_privsep_test", (char *)AC_VKLAYER_WORKER_CMD,
+        (char *)"privsep_test", (char *)AC_VKLAYER_WORKER_CMD,
         (char *)"3", NULL
     };
     char *const envp_copy[] = { NULL };
@@ -1251,7 +1271,7 @@ static int scan_target(int disabled, struct ac_implicit_layer *out)
 
         if (len > 0) {
             target[len] = '\0';
-            if (!strstr(target, "vklayer_privsep_test"))
+            if (!strstr(target, "privsep_test"))
                 break;
         }
         nanosleep(&req, NULL);
@@ -1335,21 +1355,390 @@ static void test_scans(void)
     nftw(tmpdir, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
 }
 
+/* --- The ELF symbol parser. ------------------------------------------- */
+
+#define ELF_SYMBOL "glXSwapBuffers"
+
+/* A file with just enough in it for elf_find_symbol_offset(). */
+struct tiny_elf {
+    Elf64_Ehdr eh;
+    Elf64_Shdr sh[4];           /* null, .dynsym, .dynstr, .shstrtab */
+    Elf64_Sym sym[2];
+    char dynstr[32];
+    char shstrtab[32];
+};
+
+static void tiny_elf_init(struct tiny_elf *e)
+{
+    memset(e, 0, sizeof(*e));
+    memcpy(e->eh.e_ident, ELFMAG, SELFMAG);
+    e->eh.e_ident[EI_CLASS] = ELFCLASS64;
+    e->eh.e_ident[EI_DATA] = ELFDATA2LSB;
+    e->eh.e_shentsize = sizeof(Elf64_Shdr);
+    e->eh.e_shnum = 4;
+    e->eh.e_shstrndx = 3;
+    e->eh.e_shoff = offsetof(struct tiny_elf, sh);
+    memcpy(e->shstrtab, "\0.dynsym\0.dynstr", 17);
+    strcpy(e->dynstr + 1, ELF_SYMBOL);
+    e->sh[1].sh_name = 1;
+    e->sh[1].sh_type = SHT_DYNSYM;
+    e->sh[1].sh_offset = offsetof(struct tiny_elf, sym);
+    e->sh[1].sh_size = sizeof(e->sym);
+    e->sh[1].sh_entsize = sizeof(Elf64_Sym);
+    e->sh[2].sh_name = 9;
+    e->sh[2].sh_type = SHT_STRTAB;
+    e->sh[2].sh_offset = offsetof(struct tiny_elf, dynstr);
+    e->sh[2].sh_size = sizeof(e->dynstr);
+    e->sh[3].sh_type = SHT_STRTAB;
+    e->sh[3].sh_offset = offsetof(struct tiny_elf, shstrtab);
+    e->sh[3].sh_size = sizeof(e->shstrtab);
+    e->sym[1].st_name = 1;
+    e->sym[1].st_value = 0x1234;
+    e->sym[1].st_size = 17;
+}
+
+/* An open memory file holding buf[0..len), extended with zeros to `size`. */
+static int elf_file(const void *buf, size_t len, off_t size)
+{
+    int fd = memfd_create("ac_elf", MFD_CLOEXEC);
+
+    if (fd >= 0 && (write(fd, buf, len) != (ssize_t)len ||
+                    (size > (off_t)len && ftruncate(fd, size) != 0))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* The worker and this process say `want` about `symbol` in fd, which this
+ * closes. */
+static int elf_agree(int fd, const char *symbol, int want)
+{
+    uint64_t off1 = 0, size1 = 0, off2 = 0, size2 = 0;
+    int here, there;
+
+    if (fd < 0)
+        return 0;
+    here = elf_find_symbol_offset(fd, symbol, &off1, &size1);
+    there = ac_elf_worker_find(fd, symbol, &off2, &size2);
+    close(fd);
+    if (here != want || there != want || off1 != off2 || size1 != size2) {
+        fprintf(stderr, "  wanted %d: here %d (%#llx, %llu), worker %d "
+                "(%#llx, %llu)\n", want,
+                here, (unsigned long long)off1, (unsigned long long)size1,
+                there, (unsigned long long)off2, (unsigned long long)size2);
+        return 0;
+    }
+    return 1;
+}
+
+static void test_elf_lookups(void)
+{
+    /* As many symbols and as long a string table as the parser accepts. */
+    const size_t big_syms = (size_t)AC_ELF_MAX_SYMS * sizeof(Elf64_Sym);
+    const size_t big_str = AC_ELF_MAX_STRTAB;
+    struct tiny_elf e;
+    Elf64_Sym last;
+    Dl_info libc;
+    int fd;
+
+    CHECK(dladdr((void *)(uintptr_t)getppid, &libc) != 0, "find libc");
+    CHECK(elf_agree(open(libc.dli_fname, O_RDONLY | O_CLOEXEC), "getppid", 0),
+          "a worker finds a symbol in the real libc");
+    CHECK(elf_agree(open(libc.dli_fname, O_RDONLY | O_CLOEXEC),
+                    "no_such_symbol", -1), "and says when there is none");
+
+    tiny_elf_init(&e);
+    CHECK(elf_agree(elf_file(&e, sizeof(e), 0), ELF_SYMBOL, 0),
+          "control: the smallest library is accepted");
+    CHECK(elf_agree(elf_file(&e, sizeof(e) - 16, 0), ELF_SYMBOL, -1),
+          "a truncated one is not");
+    memset(e.dynstr, 'x', sizeof(e.dynstr));
+    CHECK(elf_agree(elf_file(&e, sizeof(e), 0), ELF_SYMBOL, -1),
+          "nor one whose strings don't end");
+    CHECK(elf_agree(elf_file("not ELF", 7, 4096), ELF_SYMBOL, -1),
+          "nor something else");
+
+    /* 2^32 + 2 symbols are not 2. */
+    tiny_elf_init(&e);
+    e.sh[1].sh_size += (uint64_t)sizeof(Elf64_Sym) << 32;
+    CHECK(elf_agree(elf_file(&e, sizeof(e), 0), ELF_SYMBOL, -1),
+          "nor one with more symbols than fit in 32 bits");
+
+    tiny_elf_init(&e);
+    e.sh[1].sh_offset = 4096;
+    e.sh[1].sh_size = big_syms;
+    e.sh[2].sh_offset = 4096 + big_syms;
+    e.sh[2].sh_size = big_str;
+    memset(&last, 0, sizeof(last));
+    last.st_name = (Elf64_Word)(big_str - sizeof(ELF_SYMBOL));
+    last.st_value = 0x5678;
+    fd = elf_file(&e, sizeof(e), (off_t)(4096 + big_syms + big_str));
+    CHECK(fd >= 0 &&
+          pwrite(fd, &last, sizeof(last),
+                 (off_t)(4096 + big_syms - sizeof(last))) == sizeof(last) &&
+          pwrite(fd, ELF_SYMBOL, sizeof(ELF_SYMBOL),
+                 (off_t)(4096 + big_syms + last.st_name)) ==
+              sizeof(ELF_SYMBOL) &&
+          elf_agree(fd, ELF_SYMBOL, 0),
+          "the largest one the parser accepts fits the worker's limits");
+}
+
+/* How a worker that got this request ends. */
+static int elf_worker_exit(const struct ac_elf_request *req, size_t len, int fd)
+{
+    struct timespec start;
+    int sock, wstatus = 0, sent;
+    pid_t pid;
+
+    if (ac_worker_spawn(AC_ELF_WORKER_CMD, &sock, &pid) != 0)
+        return -1;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    sent = fd >= 0 ? ac_worker_send_fd(sock, req, len, fd, &start, 900)
+                   : ac_worker_send(sock, req, len, &start, 900);
+    if (reap_bounded(pid, 6000, &wstatus, NULL) != 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    close(sock);
+    return sent == 0 && WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+}
+
+/* More than one descriptor at once. */
+static int two_fds_refused(int fd)
+{
+    union {
+        char buf[CMSG_SPACE(2 * sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    int fds[2] = { fd, fd }, sv[2], got = -1, before, after, refused;
+    char byte = 'x';
+    struct iovec iov = { &byte, 1 };
+    struct msghdr msg;
+    struct cmsghdr *c;
+
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0)
+        return 0;
+    before = dup(fd);
+    close(before);
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+    c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(fds));
+    memcpy(CMSG_DATA(c), fds, sizeof(fds));
+    refused = sendmsg(sv[0], &msg, 0) == 1 &&
+              ac_worker_recv_fd(sv[1], &byte, 1, &got) == -1 && got == -1;
+    after = dup(fd);            /* the same number: none was left open */
+    close(after);
+    close(sv[0]);
+    close(sv[1]);
+    return refused && before == after;
+}
+
+static void test_elf_requests(void)
+{
+    struct ac_elf_request req;
+    struct tiny_elf e;
+    int fd, p[2];
+
+    tiny_elf_init(&e);
+    fd = elf_file(&e, sizeof(e), 0);
+    memset(&req, 0, sizeof(req));
+    req.magic = AC_ELF_WIRE_MAGIC;
+    strcpy(req.symbol, ELF_SYMBOL);
+    CHECK(fd >= 0 && elf_worker_exit(&req, sizeof(req), fd) == 0,
+          "control: a worker answers a good request and exits");
+    CHECK(elf_worker_exit(&req, sizeof(req), -1) == 125,
+          "it refuses a request without a descriptor");
+    CHECK(elf_worker_exit(&req, sizeof(req) - 1, fd) == 125, "a short one");
+    memset(req.symbol, 'x', sizeof(req.symbol));
+    CHECK(elf_worker_exit(&req, sizeof(req), fd) == 125,
+          "a symbol name that doesn't end");
+    strcpy(req.symbol, ELF_SYMBOL);
+    req.magic++;
+    CHECK(elf_worker_exit(&req, sizeof(req), fd) == 125, "another magic");
+    req.magic--;
+    if (pipe2(p, O_CLOEXEC) == 0) {
+        CHECK(elf_worker_exit(&req, sizeof(req), p[0]) == 125,
+              "and a descriptor that is no regular file");
+        close(p[0]);
+        close(p[1]);
+    }
+    CHECK(two_fds_refused(fd), "two descriptors are refused, and closed");
+    close(fd);
+}
+
+static void test_elf_fake_peers(void)
+{
+    static const struct {
+        const char *what;
+        struct ac_elf_reply rep;
+        size_t len;             /* 0: exit without an answer */
+        int want;
+    } peers[] = {
+        { "control: an ELF peer that follows the protocol is believed",
+          { AC_ELF_WIRE_MAGIC, 1, 5, 6 }, sizeof(struct ac_elf_reply), 0 },
+        { "and when it found nothing",
+          { AC_ELF_WIRE_MAGIC, 0, 0, 0 }, sizeof(struct ac_elf_reply), -1 },
+        { "one that exits is a failure", { 0, 0, 0, 0 }, 0, -2 },
+        { "a short ELF reply is refused",
+          { AC_ELF_WIRE_MAGIC, 1, 5, 6 }, sizeof(struct ac_elf_reply) - 1, -2 },
+        { "an oversized one is refused",
+          { AC_ELF_WIRE_MAGIC, 1, 5, 6 }, sizeof(struct ac_elf_reply) + 1, -2 },
+        { "another magic is refused",
+          { AC_ELF_WIRE_MAGIC + 1, 1, 5, 6 }, sizeof(struct ac_elf_reply), -2 },
+        { "an unknown status is refused",
+          { AC_ELF_WIRE_MAGIC, 2, 5, 6 }, sizeof(struct ac_elf_reply), -2 },
+        { "an offset in a \"not found\" reply is refused",
+          { AC_ELF_WIRE_MAGIC, 0, 5, 0 }, sizeof(struct ac_elf_reply), -2 },
+        { "a found symbol without an offset is refused",
+          { AC_ELF_WIRE_MAGIC, 1, 0, 6 }, sizeof(struct ac_elf_reply), -2 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(peers) / sizeof(peers[0]); i++) {
+        uint64_t offset = 0, size = 0;
+        int sv[2], rc = -99;
+        pid_t pid;
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+            CHECK(0, "socketpair for a fake ELF peer");
+            return;
+        }
+        pid = fork();
+        if (pid == 0) {
+            char buf[sizeof(struct ac_elf_reply) + 1] = { 0 };
+            struct ac_elf_request req;
+            int fd;
+
+            close(sv[0]);
+            memcpy(buf, &peers[i].rep, sizeof(peers[i].rep));
+            if (ac_worker_recv_fd(sv[1], &req, sizeof(req), &fd) < 0 ||
+                strcmp(req.symbol, ELF_SYMBOL) != 0)
+                _exit(1);
+            if (peers[i].len && write(sv[1], buf, peers[i].len) < 0)
+                _exit(1);
+            _exit(0);
+        }
+        close(sv[1]);
+        if (pid > 0) {
+            rc = ac_elf_exchange(sv[0], 2, ELF_SYMBOL, &offset, &size);
+            waitpid(pid, NULL, 0);
+        }
+        close(sv[0]);
+        CHECK(rc == peers[i].want &&
+              (rc == 0 ? offset == 5 && size == 6 : !offset && !size),
+              peers[i].what);
+    }
+}
+
+/* The render-hook comparison itself, of getppid() in this process's libc, in
+ * a child that has or hasn't patched it. */
+static int compare_in_child(int patch, int without_workers)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *code = (unsigned char *)(uintptr_t)getppid;
+    void *start = (void *)((uintptr_t)code & ~(uintptr_t)(page - 1));
+    int i, p[2], rc = -100;
+    Dl_info libc;
+    char byte;
+    pid_t pid;
+
+    if (dladdr(code, &libc) == 0 || pipe2(p, O_CLOEXEC) != 0)
+        return -100;
+    pid = fork();
+    if (pid == 0) {
+        if (patch) {
+            if (mprotect(start, (size_t)page * 2,
+                         PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+                _exit(1);
+            code[4] ^= 0xff;
+        }
+        if (write(p[1], "R", 1) != 1)
+            _exit(1);
+        for (;;)
+            pause();
+    }
+    close(p[1]);
+    if (pid > 0 && read(p[0], &byte, 1) == 1) {
+        for (i = 0; without_workers && i < AC_WORKER_MAX_STALE; i++)
+            g_ac_worker_stale_pids[i] = pid;
+        rc = compare_render_symbol(pid, libc.dli_fname,
+                                   (unsigned long long)(uintptr_t)
+                                       libc.dli_fbase, "getppid");
+        for (i = 0; without_workers && i < AC_WORKER_MAX_STALE; i++)
+            g_ac_worker_stale_pids[i] = 0;
+    }
+    close(p[0]);
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    return rc;
+}
+
+/* A target can put a FIFO where a library was. */
+static int fifo_is_skipped(void)
+{
+    char path[] = "/tmp/ac_privsep_fifo_XXXXXX";
+    int fd = mkstemp(path), rc;
+
+    if (fd < 0)
+        return 0;
+    close(fd);
+    if (unlink(path) != 0 || mkfifo(path, 0600) != 0)
+        return 0;
+    alarm(5);
+    rc = compare_render_symbol(getpid(), path, 0, ELF_SYMBOL);
+    alarm(0);
+    unlink(path);
+    return rc == -1;
+}
+
+static void test_elf_hooks(void)
+{
+    unsetenv("AC_PRIVSEP");
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+    CHECK(compare_in_child(0, 0) == 0 && ac_privsep_mode() == AC_PRIVSEP_WORKER,
+          "an unpatched function is clean, through the worker");
+    CHECK(compare_in_child(1, 0) == 1, "a patched one is found");
+    CHECK(compare_in_child(1, 1) == -1 &&
+          ac_privsep_mode() == AC_PRIVSEP_WORKER,
+          "without a worker that is inconclusive, not parsed in-process");
+    g_privsep_mode = AC_PRIVSEP_REQUIRED;
+    CHECK(compare_in_child(1, 1) == -1, "and with \"required\"");
+    g_privsep_mode = AC_PRIVSEP_OFF;
+    CHECK(compare_in_child(1, 1) == 1 && compare_in_child(0, 1) == 0,
+          "\"off\" needs no worker for it");
+    CHECK(in_child(fifo_is_skipped), "a FIFO in a library's place is skipped");
+    g_privsep_mode = AC_PRIVSEP_UNSET;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], AC_VKLAYER_WORKER_CMD) == 0)
         ac_vklayer_worker_main(argv[2]);
-    if (argc == 3 && strcmp(argv[1], "__ac_vklayer_test_forbidden") == 0) {
-        long nr = strtol(argv[2], NULL, 10);
+    if (argc == 3 && strcmp(argv[1], AC_ELF_WORKER_CMD) == 0)
+        ac_elf_worker_main(argv[2]);
+    if (argc == 4 && strcmp(argv[1], "__ac_test_forbidden") == 0) {
+        long nr = strtol(argv[3], NULL, 10);
 
-        if (ac_vklayer_seccomp_install() < 0)
+        if ((strcmp(argv[2], AC_ELF_WORKER_CMD) == 0
+                 ? ac_elf_seccomp_install()
+                 : ac_vklayer_seccomp_install()) < 0)
             _exit(125);
         (void)syscall(nr, 0, 0, 0, 0, 0, 0);
         _exit(126);     /* the call returned instead of killing us */
     }
 
     if (geteuid() != 0) {
-        fprintf(stderr, "FAIL: vklayer_privsep_test must run as root\n");
+        fprintf(stderr, "FAIL: privsep_test must run as root\n");
         return 1;
     }
     /* As in the daemon. */
@@ -1357,15 +1746,10 @@ int main(int argc, char **argv)
 
     test_blocked_worker_status();
     test_non_dumpable_ancestor();
-    test_forbidden_exec(SYS_openat, "openat kills a worker with SIGSYS");
-    test_forbidden_exec(SYS_socket, "socket kills a worker with SIGSYS");
-    test_forbidden_exec(SYS_execve, "execve kills a worker with SIGSYS");
-    test_forbidden_exec(SYS_kill, "kill kills a worker with SIGSYS");
-    test_forbidden_exec(SYS_mmap, "mmap kills a worker with SIGSYS");
-#ifdef __x86_64__
-    test_forbidden_exec((long)SYS_write | __X32_SYSCALL_BIT,
-                        "an x32 call kills a worker with SIGSYS");
-#endif
+    test_forbidden(AC_VKLAYER_WORKER_CMD);
+    test_forbidden(AC_ELF_WORKER_CMD);
+    test_forbidden_exec(AC_VKLAYER_WORKER_CMD, SYS_mmap,
+                        "mmap kills a manifest worker with SIGSYS");
     test_worker_entry_refusal();
     test_hung_worker();
     test_stopped_worker();
@@ -1380,6 +1764,10 @@ int main(int argc, char **argv)
     test_stale_table();
     test_fake_peers();
     test_scans();
+    test_elf_lookups();
+    test_elf_requests();
+    test_elf_fake_peers();
+    test_elf_hooks();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

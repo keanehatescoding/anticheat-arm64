@@ -520,7 +520,7 @@ int main(void)
     int i, n;
 
     /* Parse here, not in a restricted process: that would be this test
-     * binary again. test/vklayer_privsep_test.c covers it. */
+     * binary again. test/privsep_test.c covers it. */
     setenv("AC_PRIVSEP", "off", 1);
     snprintf(tmpdir, sizeof(tmpdir), "%s/ac_ilscan_XXXXXX",
              base && base[0] ? base : "/tmp");

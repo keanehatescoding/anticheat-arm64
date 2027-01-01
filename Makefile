@@ -315,13 +315,13 @@ implicit-layer-scan-test: test/implicit_layer_scan_test
 test/implicit_layer_scan_test: test/implicit_layer_scan_test.c $(DAEMON_DEPS)
 	$(CC) $(CFLAGS) -o $@ test/implicit_layer_scan_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
-# The restricted manifest parser process (#180), for real: needs root to give
+# The restricted parser processes (#180), for real: needs root to give
 # up privileges, so it is not part of `make ci`, whose jobs run without root.
 # CI's `privsep` job runs it, through test/privsep_test.sh.
-vklayer-privsep-test: test/vklayer_privsep_test
+privsep-test: test/privsep_test
 
-test/vklayer_privsep_test: test/vklayer_privsep_test.c $(DAEMON_DEPS)
-	$(CC) $(CFLAGS) -o $@ test/vklayer_privsep_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
+test/privsep_test: test/privsep_test.c $(DAEMON_DEPS)
+	$(CC) $(CFLAGS) -o $@ test/privsep_test.c $(DAEMON_LIB_SRCS) $(LDFLAGS)
 
 implicit-layer-baseline-test: test/implicit_layer_baseline_test
 	./test/implicit_layer_baseline_test
@@ -520,7 +520,7 @@ ci-aur-check:
 
 clean:
 	@if [ -d "$(KDIR)" ]; then $(MAKE) -C "$(KDIR)" M="$(PWD)" clean; fi
-	rm -f anticheat test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/ptracer_nominate_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/ac_report_cooldown_test test/daemon_limits_test test/daemon_reporting_test test/integrity_scan_test test/implicit_layer_baseline_test test/implicit_layer_scan_test test/vklayer_privsep_test test/environ_read_test test/compat_ioctl_layout_test
+	rm -f anticheat test/libmock_anticheat.so test/priv_drop_test test/render_hook_test test/mount_ns_probe test/anon_exec_test test/thread_exit_migration_test test/thread_spawn_after_protect_test test/ptracer_nominate_test test/ioctl_fuzz test/baseline_test test/ac_report_status_test test/ac_report_url_test test/ac_report_cooldown_test test/daemon_limits_test test/daemon_reporting_test test/integrity_scan_test test/implicit_layer_baseline_test test/implicit_layer_scan_test test/privsep_test test/environ_read_test test/compat_ioctl_layout_test
 
 install: all
 	@if [ -z "$(DESTDIR)" ] && [ "$$(id -u)" -ne 0 ]; then echo "error: 'make install' writes to /usr/local and /lib/modules -- run as root, or set DESTDIR= for a staged/packaging install"; exit 1; fi
@@ -579,4 +579,4 @@ install-deck: all
 uninstall-deck:
 	rm -rf "$(DECK_PREFIX)"
 
-.PHONY: all module daemon hooks mock test-mock priv-drop-test render-hook-test mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test ptracer-nominate-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test ac-report-cooldown-test daemon-limits-test daemon-reporting-test integrity-scan-test implicit-layer-baseline-test implicit-layer-scan-test vklayer-privsep-test environ-read-test compat-ioctl-layout-test ci ci-aur-check ci-actions-pin-check clean install uninstall install-deck uninstall-deck
+.PHONY: all module daemon hooks mock test-mock priv-drop-test render-hook-test mount-ns-test thread-exit-migration-test thread-spawn-after-protect-test ptracer-nominate-test ioctl-fuzz baseline-test ac-report-status-test ac-report-url-test ac-report-cooldown-test daemon-limits-test daemon-reporting-test integrity-scan-test implicit-layer-baseline-test implicit-layer-scan-test privsep-test environ-read-test compat-ioctl-layout-test ci ci-aur-check ci-actions-pin-check clean install uninstall install-deck uninstall-deck
