@@ -206,17 +206,18 @@ static pid_t spawn_blocked_worker(int *parent_sock)
            pid : -1;
 }
 
-/* One manifest over an existing socket: 1 a layer, 0 none, -1 no valid
- * reply. */
+/* One manifest over an existing socket, and its first layer. Returns how many
+ * it has, or -1 for no valid reply. */
 static int exchange_one(int sock, const char *json,
                         struct ac_implicit_layer *layer)
 {
     const struct ac_manifest_buf m = { (char *)json, strlen(json) };
-    unsigned char found = 0;
+    struct ac_manifest_layers found;
 
-    if (ac_vklayer_exchange(sock, &m, 1, layer, &found) != 1)
+    if (ac_vklayer_exchange(sock, &m, 1, &found) != 1)
         return -1;
-    return found;
+    *layer = found.layer[0];
+    return (int)found.count;
 }
 
 /* The blocked worker must show the full sandbox posture in
@@ -783,7 +784,8 @@ static void test_forbidden(const char *worker)
 static void test_worker_entry_refusal(void)
 {
     static const char valid_json[] =
-        "{\"name\":\"VK_LAYER_mock\",\"library_path\":\"/tmp/fake.so\"}";
+        "{\"layer\":{\"name\":\"VK_LAYER_mock\","
+        "\"library_path\":\"/tmp/fake.so\"}}";
     char *const argv_copy[] = {
         (char *)"privsep_test", (char *)AC_VKLAYER_WORKER_CMD,
         (char *)"3", NULL
@@ -939,13 +941,12 @@ static void test_stopped_worker(void)
 static int same_as_in_process(const char *json, size_t len)
 {
     const struct ac_manifest_buf m = { (char *)json, len };
-    struct ac_implicit_layer here, there;
-    unsigned char found = 2;
-    int want = ac_parse_layer_manifest(json, len, &here);
+    struct ac_manifest_layers here, there;
 
+    ac_parse_layer_manifest(json, len, &here);
     memset(&there, 0xff, sizeof(there));
-    return ac_vklayer_worker_parse(&m, 1, &there, &found) == 1 &&
-           found == want && memcmp(&here, &there, sizeof(here)) == 0;
+    return ac_vklayer_worker_parse(&m, 1, &there) == 1 &&
+           memcmp(&here, &there, sizeof(here)) == 0;
 }
 
 static void test_round_trips(void)
@@ -953,15 +954,18 @@ static void test_round_trips(void)
     static const char *const manifests[] = {
         "{\"layer\":{\"name\":\"VK_LAYER_a\",\"library_path\":\"/a.so\","
         "\"disable_environment\":{\"NO_A\":\"1\"}}}",
-        "{\"name\":\"VK_LAYER_b\",\"library_path\":\"/b.so\"}",
-        "{\"name\":\"VK_LAYER_no_library\"}",
-        "{\"library_path\":\"/no_name.so\"}",
+        "{\"layers\":[{\"name\":\"VK_LAYER_b\",\"library_path\":\"/b.so\"},"
+        "{\"name\":\"VK_LAYER_c\",\"library_path\":\"/c.so\","
+        "\"disable_environment\":{\"NO_C\":\"1\"}}]}",
+        "{\"layer\":{\"n\\u0061me\":\"VK_LAYER_d\"}}",
+        "{\"layer\":{\"name\":\"VK_LAYER_no_library\"}}",
+        "{\"layer\":{\"library_path\":\"/no_name.so\"}}",
         "not json at all",
-        "{\"name\":\"unterminated",
-        "{\"name\":\"trailing backslash\\",
-        "{\"name\":\"esc\\\"aped\",\"library_path\":\"C:\\\\x\"}",
-        "{\"name\":\"\",\"library_path\":\"\"}",
-        "{\"name\" : \"n\" , \"library_path\"\n:\t\"l\"",
+        "{\"layer\":{\"name\":\"unterminated",
+        "{\"layer\":{\"name\":\"trailing backslash\\",
+        "{\"layer\":{\"name\":\"esc\\\"aped\",\"library_path\":\"C:\\\\x\"}}",
+        "{\"layer\":{\"name\":\"\",\"library_path\":\"\"}}",
+        "{\"layer\":{\"name\" : \"n\" , \"library_path\"\n:\t\"l\"",
     };
     static char big[AC_MANIFEST_MAX_BYTES];
     size_t i, off;
@@ -972,10 +976,10 @@ static void test_round_trips(void)
     CHECK(same, "worker and in-process parsing agree on small manifests");
 
     memset(big, ' ', sizeof(big));
-    off = (size_t)snprintf(big, sizeof(big), "{\"name\":\"");
+    off = (size_t)snprintf(big, sizeof(big), "{\"layer\":{\"name\":\"");
     memset(big + off, 'N', 1000);       /* cut to fit the reply */
     off += 1000;
-    memcpy(big + off, "\",\"library_path\":\"/x\"", 21);
+    memcpy(big + off, "\",\"library_path\":\"/x\"}}", 23);
     CHECK(same_as_in_process(big, sizeof(big) - 1),
           "and on the largest one, with an overlong name");
     memset(big, 0, sizeof(big));
@@ -988,29 +992,29 @@ static void test_batch(void)
 {
     static char text[AC_VKLAYER_BATCH_MAX][96];
     struct ac_manifest_buf m[AC_VKLAYER_BATCH_MAX];
-    struct ac_implicit_layer out[AC_VKLAYER_BATCH_MAX];
-    unsigned char found[AC_VKLAYER_BATCH_MAX];
+    static struct ac_manifest_layers out[AC_VKLAYER_BATCH_MAX];
     struct timespec t0, t1;
     char want[32];
     unsigned int i, ok = 0;
 
     for (i = 0; i < AC_VKLAYER_BATCH_MAX; i++) {
         /* Every third one is no layer. */
-        snprintf(text[i], sizeof(text[i]), "{\"name\":\"L%u\"%s}", i,
+        snprintf(text[i], sizeof(text[i]), "{\"layer\":{\"name\":\"L%u\"%s}}", i,
                  i % 3 ? ",\"library_path\":\"/l.so\"" : "");
         m[i].json = text[i];
         m[i].len = strlen(text[i]);
     }
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    CHECK(ac_vklayer_worker_parse(m, AC_VKLAYER_BATCH_MAX, out, found) ==
+    CHECK(ac_vklayer_worker_parse(m, AC_VKLAYER_BATCH_MAX, out) ==
           AC_VKLAYER_BATCH_MAX, "one worker answers a full batch");
     clock_gettime(CLOCK_MONOTONIC, &t1);
     fprintf(stderr, "privsep: a batch of %d took %ld ms\n",
             AC_VKLAYER_BATCH_MAX, elapsed_ms(&t0, &t1));
     for (i = 0; i < AC_VKLAYER_BATCH_MAX; i++) {
         snprintf(want, sizeof(want), "L%u", i);
-        ok += i % 3 ? found[i] && strcmp(out[i].name, want) == 0
-                    : !found[i] && out[i].name[0] == '\0';
+        ok += i % 3 ? out[i].count == 1 &&
+                      strcmp(out[i].layer[0].name, want) == 0
+                    : out[i].count == 0;
     }
     CHECK(ok == AC_VKLAYER_BATCH_MAX, "each reply belongs to its manifest");
 }
@@ -1118,8 +1122,8 @@ static void test_stale_table(void)
 
 enum fake {
     FAKE_GOOD, FAKE_SILENT, FAKE_EXIT, FAKE_SHORT, FAKE_LONG, FAKE_MAGIC,
-    FAKE_INDEX, FAKE_STATUS, FAKE_NO_NUL, FAKE_AFTER_NUL, FAKE_HIDDEN_LAYER,
-    FAKE_COUNT
+    FAKE_INDEX, FAKE_MANY, FAKE_UNREAD, FAKE_NO_NUL, FAKE_AFTER_NUL,
+    FAKE_HIDDEN_LAYER, FAKE_COUNT
 };
 
 static const char *const fake_what[FAKE_COUNT] = {
@@ -1130,10 +1134,11 @@ static const char *const fake_what[FAKE_COUNT] = {
     [FAKE_LONG] = "an oversized reply is refused",
     [FAKE_MAGIC] = "a reply with another magic is refused",
     [FAKE_INDEX] = "a reply for another manifest is refused",
-    [FAKE_STATUS] = "an unknown status is refused",
+    [FAKE_MANY] = "more layers than fit are refused",
+    [FAKE_UNREAD] = "an unknown \"unread\" is refused",
     [FAKE_NO_NUL] = "an unterminated string is refused",
     [FAKE_AFTER_NUL] = "bytes after a string's end are refused",
-    [FAKE_HIDDEN_LAYER] = "a layer in a \"no layer\" reply is refused",
+    [FAKE_HIDDEN_LAYER] = "a layer past the count is refused",
 };
 
 static _Noreturn void fake_peer(int sock, enum fake mode)
@@ -1150,8 +1155,8 @@ static _Noreturn void fake_peer(int sock, enum fake mode)
         memset(&out, 0, sizeof(out));
         out.rep.magic = AC_VKLAYER_WIRE_MAGIC;
         out.rep.index = i;
-        out.rep.status = 1;
-        strcpy(out.rep.layer.name, "fake");
+        out.rep.found.count = 1;
+        strcpy(out.rep.found.layer[0].name, "fake");
         if (i == 1) {           /* the first reply is always good */
             switch (mode) {
             case FAKE_SILENT:  pause(); break;
@@ -1160,13 +1165,21 @@ static _Noreturn void fake_peer(int sock, enum fake mode)
             case FAKE_LONG:    len = sizeof(out); break;
             case FAKE_MAGIC:   out.rep.magic++; break;
             case FAKE_INDEX:   out.rep.index = 0; break;
-            case FAKE_STATUS:  out.rep.status = 2; break;
-            case FAKE_NO_NUL:
-                memset(out.rep.layer.library_path, 'x',
-                       sizeof(out.rep.layer.library_path));
+            case FAKE_MANY:
+                out.rep.found.count = AC_MANIFEST_MAX_LAYERS + 1;
                 break;
-            case FAKE_AFTER_NUL:    out.rep.layer.disable_env[9] = 'x'; break;
-            case FAKE_HIDDEN_LAYER: out.rep.status = 0; break;
+            case FAKE_UNREAD:  out.rep.found.unread = 2; break;
+            case FAKE_NO_NUL:
+                memset(out.rep.found.layer[0].library_path, 'x',
+                       sizeof(out.rep.found.layer[0].library_path));
+                break;
+            case FAKE_AFTER_NUL:
+                out.rep.found.layer[0].disable_env[9] = 'x';
+                break;
+            case FAKE_HIDDEN_LAYER:
+                strcpy(out.rep.found.layer[AC_MANIFEST_MAX_LAYERS - 1].name,
+                       "hidden");
+                break;
             default:           break;
             }
         }
@@ -1185,13 +1198,13 @@ static void test_fake_peers(void)
     int mode;
 
     for (mode = 0; mode < FAKE_COUNT; mode++) {
-        struct ac_implicit_layer out[3];
-        unsigned char found[3] = { 0 };
+        static struct ac_manifest_layers out[3];
         struct timespec t0, t1;
         unsigned int done = 99;
         int sv[2];
         pid_t pid;
 
+        memset(out, 0, sizeof(out));
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
             CHECK(0, "socketpair for a fake peer");
             return;
@@ -1204,15 +1217,15 @@ static void test_fake_peers(void)
         close(sv[1]);
         clock_gettime(CLOCK_MONOTONIC, &t0);
         if (pid > 0)
-            done = ac_vklayer_exchange(sv[0], m, 3, out, found);
+            done = ac_vklayer_exchange(sv[0], m, 3, out);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         close(sv[0]);
         if (pid > 0) {
             kill(pid, SIGKILL);
             waitpid(pid, NULL, 0);
         }
-        CHECK(done == (mode == FAKE_GOOD ? 3U : 1U) && found[0] == 1 &&
-              strcmp(out[0].name, "fake") == 0 &&
+        CHECK(done == (mode == FAKE_GOOD ? 3U : 1U) && out[0].count == 1 &&
+              strcmp(out[0].layer[0].name, "fake") == 0 &&
               elapsed_ms(&t0, &t1) < AC_VKLAYER_DEADLINE_MS + 500,
               fake_what[mode]);
     }

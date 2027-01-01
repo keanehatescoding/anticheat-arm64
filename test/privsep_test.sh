@@ -21,7 +21,7 @@ dir=$(mktemp -d /tmp/ac_privsep_cli_XXXXXX) || exit 1
 trap 'rm -rf "$dir"' EXIT
 # As installed: other users, and so the restricted processes, can't read it.
 install -m 0711 anticheat "$dir/anticheat" || exit 1
-echo '{"name":"VK_LAYER_AC_CLI","library_path":"/ac-cli.so"}' > "$dir/a.json"
+echo '{"layer":{"name":"VK_LAYER_AC_CLI","library_path":"/ac-cli.so"}}' > "$dir/a.json"
 
 # The CLI scans itself: after `exec` this pid is the scanner. "required" means
 # that it can't have parsed the manifest without a worker.
