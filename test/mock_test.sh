@@ -601,7 +601,7 @@ else
 fi
 rm -rf "$AC_RUNDIR"
 
-# Where manifests and ELF symbols are parsed (#180). Without real root no
+# Where manifests, ELF symbols and environments are parsed (#180). Without real root no
 # restricted process can start, which is what "auto" and "required" are for.
 if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
     echo "== AC_PRIVSEP without a working parser process =="
@@ -616,7 +616,7 @@ if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
     expect_out "auto: falls back"              "VK_LAYER_AC_MOCK -> /ac.so" vkscan auto
     expect_out "auto: warns about it"          "own privileges" vkscan auto
     expect_out "unknown value: means auto"     "own privileges" vkscan bogus
-    expect_out "required: is inconclusive"     "inconclusive: the manifest parser process failed" vkscan required
+    expect_out "required: is inconclusive"     "inconclusive: the restricted process that reads the environment failed" vkscan required
     if vkscan required 2>&1 | grep -qF "VK_LAYER_AC_MOCK"; then
         fail "required: parsed the manifest anyway"
     else
@@ -632,6 +632,15 @@ if [ "$(awk '/^Uid:/ { print $2 }' /proc/self/status)" -ne 0 ]; then
     expect_out "off: symbols in-process"       "symbols parsed in: this process, AC_PRIVSEP=off" hookscan off
     expect_out "auto: symbols fall back"       "symbols parsed in: this process, as a restricted one" hookscan auto
     expect_out "required: symbols don't"       "symbols parsed in: restricted process, required" hookscan required
+    # shellcheck disable=SC2329 # expect_out calls it
+    envscan() {
+        # shellcheck disable=SC2016
+        env AC_PRIVSEP="$1" VK_LAYER_PATH=/ac-mock-layers \
+            bash -c 'exec ./anticheat scan --pid $BASHPID --check-vklayers'
+    }
+    expect_out "off: environ in-process"       "Environment read in: this process, AC_PRIVSEP=off" envscan off
+    expect_out "auto: environ falls back"      "VK_LAYER_PATH=/ac-mock-layers" envscan auto
+    expect_out "required: environ is inconclusive" "the restricted process for it failed or can't be used" envscan required
 fi
 
 echo

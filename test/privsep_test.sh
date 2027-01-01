@@ -19,6 +19,8 @@ fi
 
 dir=$(mktemp -d /tmp/ac_privsep_cli_XXXXXX) || exit 1
 trap 'rm -rf "$dir"' EXIT
+# As installed: other users, and so the restricted processes, can't read it.
+install -m 0711 anticheat "$dir/anticheat" || exit 1
 echo '{"name":"VK_LAYER_AC_CLI","library_path":"/ac-cli.so"}' > "$dir/a.json"
 
 # The CLI scans itself: after `exec` this pid is the scanner. "required" means
@@ -27,11 +29,15 @@ echo '{"name":"VK_LAYER_AC_CLI","library_path":"/ac-cli.so"}' > "$dir/a.json"
 out=$(env LD_PRELOAD="$PWD/test/libmock_anticheat.so" AC_MOCK_ROOT=1 \
           AC_MOCK_STATE="$dir/state" AC_PRIVSEP=required \
           VK_IMPLICIT_LAYER_PATH="$dir" \
-          bash -c 'exec ./anticheat scan --pid $BASHPID --check-implicit-layers --check-hooks' 2>&1)
+          VK_LAYER_PATH=/ac-cli-layers AC_CLI="$dir/anticheat" \
+          bash -c 'exec "$AC_CLI" scan --pid $BASHPID --check-implicit-layers --check-hooks --check-preload --check-vklayers' 2>&1)
 rc=$?
 if [ "$rc" -eq 0 ] &&
    grep -qF "manifests parsed in: restricted process, required" <<< "$out" &&
    grep -qF "symbols parsed in: restricted process, required" <<< "$out" &&
+   [ "$(grep -cF "Environment read in: restricted process, required" <<< "$out")" -eq 2 ] &&
+   grep -qF "libmock_anticheat.so" <<< "$out" &&
+   grep -qF "/ac-cli-layers" <<< "$out" &&
    grep -qF "VK_LAYER_AC_CLI -> /ac-cli.so" <<< "$out" &&
    ! grep -qF "inconclusive" <<< "$out"; then
     echo "PASS: ./anticheat parses in restricted processes"
