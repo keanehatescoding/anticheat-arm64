@@ -6658,15 +6658,16 @@ static void log_implicit_layers(const struct ac_prot_item *item,
     room = AC_LOGMSG_BUF - 1 - strlen(head);
     for (i = 0; i < n; i++) {
         char one[2 * AC_MANIFEST_STR_LEN + 32];
+        const char *lib = ids[i].lib[0] ? ids[i].lib : "(no library_path)";
         size_t len;
 
         if (b && !ac_implicit_baseline_lacks(b, &ids[i], 1))
             continue;
         len = (size_t)snprintf(one, sizeof(one), "%s [%s]", ids[i].name,
-                               ids[i].lib);
+                               lib);
         if (len > room)     /* on its own line; only the library is cut */
             snprintf(one, sizeof(one), "(cut off) %s [%s]", ids[i].name,
-                     ids[i].lib);
+                     lib);
         if (used && used + 2 + len > room) {
             logmsg(LOG_WARNING, "%s%s", head, line);
             used = 0;

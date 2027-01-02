@@ -1271,14 +1271,14 @@ int main(void)
         snprintf(id[1].name, sizeof(id[1].name), "B");
         /* No complete scan yet. */
         CHECK(partial_log_lines(&item, id, 1) == 2 &&
-              strstr(logged, "inconclusive") && strstr(logged, "A []"),
+              strstr(logged, "inconclusive") && strstr(logged, "A [(no library_path)]"),
               "no baseline: the first partial scan warns and names its layer");
         CHECK(b->in_use && b->partial_only,
               "a partial scan does not create a baseline");
         CHECK(partial_log_lines(&item, id, 1) == 0,
               "no baseline: the same partial scan again is quiet");
         CHECK(partial_log_lines(&item, id, 2) == 1 &&
-              strstr(logged, "B []") && !strstr(logged, "A []"),
+              strstr(logged, "B [(no library_path)]") && !strstr(logged, "A [(no library_path)]"),
               "no baseline: a new layer in a later partial scan is named");
         CHECK(partial_log_lines(&item, id, 2) == 0,
               "no baseline: and only once");
@@ -1316,7 +1316,7 @@ int main(void)
             CHECK(partial_log_lines(&item, id, 2) == 1,
                   "full baseline: another new layer is logged");
             CHECK(partial_log_lines(&item, other, max) > 1 &&
-                  strstr(logged, "other0 []") && strstr(logged, "other63 []"),
+                  strstr(logged, "other0 [(no library_path)]") && strstr(logged, "other63 [(no library_path)]"),
                   "every one of many new layers is logged");
             CHECK(partial_log_lines(&item, other, max) == 0,
                   "but not again while the scan stays the same");
