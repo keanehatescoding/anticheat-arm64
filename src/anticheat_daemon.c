@@ -4544,25 +4544,21 @@ static int json_span_copy(const struct json_span *s, char *out, size_t outsz)
 }
 
 /* The members of a layer that we use. */
-enum {
-    AC_LAYER_NAME,
-    AC_LAYER_LIBRARY,
-    AC_LAYER_DISABLE,
-    AC_LAYER_COMPONENTS,
-    AC_LAYER_NVALUES
-};
+enum { AC_LAYER_NAME, AC_LAYER_LIBRARY, AC_LAYER_DISABLE, AC_LAYER_COMPONENTS,
+       AC_LAYER_NVALUES };
 
 /* Adds a layer to *out if it has a name and either a library_path or
  * component_layers (a meta-layer names the layers it loads, with no library of
  * its own; the loader accepts it the same way, v1.4.326). One missing both is
- * skipped, not guessed at. */
+ * skipped, not guessed at. `seen` is the members it has, as bits. */
 static void ac_manifest_add_layer(struct ac_manifest_layers *out,
-                                  const struct json_span *value)
+                                  const struct json_span *value,
+                                  unsigned int seen)
 {
     struct ac_implicit_layer *l;
     int exact;
     int has_lib = value[AC_LAYER_LIBRARY].p != NULL;
-    int has_components = value[AC_LAYER_COMPONENTS].p != NULL;
+    int has_components = (seen & (1U << AC_LAYER_COMPONENTS)) != 0;
 
     if (!value[AC_LAYER_NAME].p || (!has_lib && !has_components))
         return;
@@ -4694,7 +4690,7 @@ static void ac_parse_layer_manifest(const char *json, size_t len,
             if (depth <= layer_depth)
                 in_disable = 0;
             if (depth < layer_depth) {
-                ac_manifest_add_layer(out, value);
+                ac_manifest_add_layer(out, value, layer_seen);
                 layer_depth = 0;
             }
             if (depth < 2)
@@ -4711,7 +4707,7 @@ static void ac_parse_layer_manifest(const char *json, size_t len,
             break;              /* the loader ignores what follows */
     }
     if (layer_depth)            /* cut short: report what there is */
-        ac_manifest_add_layer(out, value);
+        ac_manifest_add_layer(out, value, layer_seen);
     /* Both "layer" and "layers": which one counts is up to the loader. */
     if (odd || depth != 0 || root_seen == 3U)
         for (i = 0; i < out->count; i++)
@@ -6675,15 +6671,16 @@ static void log_implicit_layers(const struct ac_prot_item *item,
     room = AC_LOGMSG_BUF - 1 - strlen(head);
     for (i = 0; i < n; i++) {
         char one[2 * AC_MANIFEST_STR_LEN + 32];
+        const char *lib = ids[i].lib[0] ? ids[i].lib : "(no library_path)";
         size_t len;
 
         if (b && !ac_implicit_baseline_lacks(b, &ids[i], 1))
             continue;
         len = (size_t)snprintf(one, sizeof(one), "%s [%s]", ids[i].name,
-                               ids[i].lib);
+                               lib);
         if (len > room)     /* on its own line; only the library is cut */
             snprintf(one, sizeof(one), "(cut off) %s [%s]", ids[i].name,
-                     ids[i].lib);
+                     lib);
         if (used && used + 2 + len > room) {
             logmsg(LOG_WARNING, "%s%s", head, line);
             used = 0;

@@ -463,9 +463,10 @@ own `$HOME`, which would silently miss the entire per-user vector.
 **Manifests are parsed, never executed, and never trusted as well-formed.**
 This is exactly the kind of file the check exists to be suspicious of, so
 `ac_parse_layer_manifest()` is a small, targeted extractor for the specific
-fields this schema needs (`name`, `library_path`, and the first key inside
-`disable_environment`'s nested object) — not a general JSON parser, bounded and defensive throughout, the
-same posture as `elf_find_symbol_offset()` in the render-hook check.
+fields this schema needs (`name`, `library_path`, whether there are
+`component_layers`, and the first key inside `disable_environment`'s nested
+object) — not a general JSON parser, bounded and defensive throughout, the same
+posture as `elf_find_symbol_offset()` in the render-hook check.
 Nothing from a discovered layer's `library_path` is ever opened or loaded,
 only reported. Verified directly, not just reasoned about: a truncated,
 syntactically-broken manifest and 500 bytes of raw random data dropped in
@@ -475,20 +476,22 @@ the same directory don't crash or hang the check, they're just skipped.
 of a `layers` array for a layer, and in files of version 1.0.0 also the members
 after `layer`. It ignores case in member names and uses the first match. The
 daemon does the same, and doesn't look at the version: it may report a layer
-that the loader skips, but not the reverse. It doesn't decode JSON escapes in
-member names, which no ordinary manifest has, and it holds up to 8 layers for
-each file. If a manifest has an escaped name where it matters, or more layers,
-the scan is inconclusive, and the layers it did find are still reported.
+that the loader skips, but not the reverse. A meta-layer has `component_layers`
+instead of a library and makes the loader load those layers; it is listed with
+`(no library_path)`. The daemon doesn't decode JSON escapes in member names,
+which no ordinary manifest has, and it holds up to 8 layers for each file. If a
+manifest has an escaped name where it matters, or more layers, the scan is
+inconclusive, and the layers it did find are still reported.
 
 **A `disable_environment` only counts if it can't be misread.** It hides a
-layer from the report, so a manifest could be written to make the daemon see
-a different variable than the Vulkan loader does. The daemon ignores it in
-every layer of a manifest that has an object beside its `layer` or `layers`, or
-that repeats one of the members it uses (`layer` or `layers`, `name`,
-`library_path`, `disable_environment`), or spells one in another case or with
-escapes. It also ignores it in a layer where one of the values it uses contains
-escapes or is longer than 255 bytes. Such a layer is reported even if the
-process has disabled it.
+layer from the report, so a manifest could be written to make the daemon see a
+different variable than the Vulkan loader does. The daemon ignores it in every
+layer of a manifest that has an object beside its `layer` or `layers`, or that
+repeats one of the members it uses (`layer` or `layers`, `name`,
+`library_path`, `component_layers`, `disable_environment`), or spells one in
+another case or with escapes. It also ignores it in a layer where one of the
+values it uses contains escapes or is longer than 255 bytes. Such a layer is
+reported even if the process has disabled it.
 
 **Manifests, library symbols and environments are parsed in a separate
 process that has no privileges.** The target chooses what is in them. For
