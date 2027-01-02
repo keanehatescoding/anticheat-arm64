@@ -46,6 +46,36 @@ jobs:
       - name: Build with warnings-as-errors, run the full userspace gate
         run: make ci
 
+  # --- report server on every supported distribution ---
+  # `make ci` above runs these same tests on the runner's Python and SQLite
+  # only. This runs them with the versions the packages use.
+  server:
+    name: server tests (${{ matrix.image }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: debian, image: "debian:trixie" }
+          - { distro: debian, image: "ubuntu:24.04" }
+          - { distro: debian, image: "ubuntu:26.04" }
+          - { distro: fedora, image: "fedora:latest" }
+          # Third-party: Arch Linux ARM has no official image.
+          - { distro: arch, image: "menci/archlinuxarm:base-devel" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run every server test
+        env:
+          IMAGE: ${{ matrix.image }}
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          docker run --rm -v "$PWD:/src:ro" "$IMAGE" \
+            /src/scripts/server-tests.sh "$DISTRO"
+
   # --- restricted parser processes, with real privileges (#180) ---
   # Separate from `userspace` because it needs root, which `make ci` must not.
   # The seccomp filters differ per architecture, so this also runs natively on

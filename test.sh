@@ -42,6 +42,7 @@ cleanup() {
 trap cleanup EXIT
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+command -v strace >/dev/null 2>&1 || { echo "strace is required (used by ptrace-denial checks)"; exit 1; }
 
 say "building"
 make >/dev/null 2>&1 || { echo "build failed"; exit 1; }
@@ -98,7 +99,7 @@ say "fork inheritance: child of protected process should inherit"
 sleep 0.5
 CHILD_PID=$(cat "$CHILD_PIDFILE" 2>/dev/null)
 rm -f "$CHILD_PIDFILE"
-if [ -n "$CHILD_PID" ] && ./anticheat list | grep -q "$CHILD_PID"; then
+if [ -n "$CHILD_PID" ] && ./anticheat list | grep -qw -- "$CHILD_PID"; then
     ok "child pid $CHILD_PID inherited protection"
 else
     bad "fork inheritance (child pid was '$CHILD_PID')"
