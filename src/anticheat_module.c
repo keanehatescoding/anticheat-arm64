@@ -2438,20 +2438,66 @@ static struct kprobe *ac_kprobes[] = {
 static bool ac_kp_ok[ARRAY_SIZE(ac_kprobes)];  /* per-slot registration state */
 static unsigned int ac_kprobes_registered;     /* count, for the log line */
 
+/*
+ * Probes whose absence takes a documented defense away. They attach by
+ * symbol name, so a kernel that renames or inlines one leaves the defense
+ * off while the module still loads. ac_init() reports that.
+ *
+ * The compat entries matter only with CONFIG_COMPAT: without it there are no
+ * such symbols and no 32-bit tasks. process_vm_readv/writev are the
+ * exception. Their compat table entries point at the native wrappers, which
+ * have a probe of their own, so those compat probes may always be missing.
+ */
+static const bool ac_kp_essential[ARRAY_SIZE(ac_kprobes)] = {
+    true,                           /* ptrace */
+    IS_ENABLED(CONFIG_COMPAT),      /* ptrace (compat) */
+    true,                           /* process_vm_readv */
+    false,                          /* process_vm_readv (compat) */
+    true,                           /* process_vm_writev */
+    false,                          /* process_vm_writev (compat) */
+};
+static const bool ac_kretp_essential[ARRAY_SIZE(ac_kretprobes)] = {
+    true,                           /* kernel_clone: fork inheritance */
+    true, true,                     /* execve, execveat: exec rekey */
+    IS_ENABLED(CONFIG_COMPAT),      /* execve (compat) */
+    IS_ENABLED(CONFIG_COMPAT),      /* execveat (compat) */
+    true,                           /* prctl: PR_SET_PTRACER exemption */
+};
+
+/* Essential probes that failed to register. Names, not one joined string,
+ * which wouldn't fit in an event. They point at the string literals in the
+ * probe definitions above. */
+static const char *ac_degraded_names[ARRAY_SIZE(ac_kprobes) +
+                                     ARRAY_SIZE(ac_kretprobes)];
+static unsigned int ac_degraded_n;
+
+static void ac_probe_failed(const char *type, const char *name, int err,
+                            bool essential)
+{
+    if (!essential) {
+        if (ac_verbose)
+            pr_info("%s %s unavailable: %d (optional)\n", type, name, err);
+        return;
+    }
+    pr_err("%s %s FAILED to register: %d -- the defense it provides is NOT active\n",
+           type, name, err);
+    ac_degraded_names[ac_degraded_n++] = name;
+}
+
 static void ac_register_kprobes(void)
 {
     unsigned int i;
 
+    ac_degraded_n = 0;
     for (i = 0; i < ARRAY_SIZE(ac_kprobes); i++) {
         int ret = register_kprobe(ac_kprobes[i]);
 
         ac_kp_ok[i] = (ret == 0);
-        if (ret == 0) {
+        if (ret == 0)
             ac_kprobes_registered++;
-        } else if (ac_verbose) {
-            pr_info("kprobe %s unavailable: %d\n",
-                    ac_kprobes[i]->symbol_name, ret);
-        }
+        else
+            ac_probe_failed("kprobe", ac_kprobes[i]->symbol_name, ret,
+                            ac_kp_essential[i]);
     }
     /* Only protected callers hold a kernel_clone instance (see
      * ac_clone_entry()), but each can sleep in vfork(), so scale the
@@ -2462,12 +2508,11 @@ static void ac_register_kprobes(void)
         int ret = register_kretprobe(ac_kretprobes[i]);
 
         ac_kretp_ok[i] = (ret == 0);
-        if (ret == 0) {
+        if (ret == 0)
             ac_kretprobes_registered++;
-        } else if (ac_verbose) {
-            pr_info("kretprobe %s unavailable: %d\n",
-                    ac_kretprobes[i]->kp.symbol_name, ret);
-        }
+        else
+            ac_probe_failed("kretprobe", ac_kretprobes[i]->kp.symbol_name,
+                            ret, ac_kretp_essential[i]);
     }
 }
 
@@ -2626,12 +2671,11 @@ static unsigned long long ac_module_size(const struct module *mod)
  * Note this is a containment check, not a liveness check: it says the
  * pointer is a module, not that the module cannot go away underneath us.
  * The walk is still best-effort against concurrent unload, as before. */
-static bool ac_module_sane(const struct module *m)
+static bool ac_module_layout_sane(const struct module *m)
 {
     unsigned long addr = (unsigned long)m;
     void *data_base, *text_base;
     unsigned int data_size, text_size;
-    enum module_state state;
 
     if (!m)
         return false;
@@ -2653,11 +2697,6 @@ static bool ac_module_sane(const struct module *m)
 
     /* m is a real struct module from here on, but it is still shared
      * with concurrent loads/unloads, so keep reading defensively. */
-    if (copy_from_kernel_nofault(&state, &m->state, sizeof(state)))
-        return false;
-    if (state != MODULE_STATE_LIVE)
-        return false;
-
     if (copy_from_kernel_nofault(&text_base, &m->mem[MOD_TEXT].base,
                                  sizeof(text_base)) ||
         copy_from_kernel_nofault(&text_size, &m->mem[MOD_TEXT].size,
@@ -2668,6 +2707,16 @@ static bool ac_module_sane(const struct module *m)
     if (text_size > 0x40000000UL)   /* > 1 GiB text: bogus */
         return false;
     return true;
+}
+
+static bool ac_module_sane(const struct module *m)
+{
+    enum module_state state;
+
+    /* Layout first: it rejects the list head, whose ->state isn't one. */
+    return ac_module_layout_sane(m) &&
+           !copy_from_kernel_nofault(&state, &m->state, sizeof(state)) &&
+           state == MODULE_STATE_LIVE;
 }
 
 static int ac_build_vma_snapshot(struct ac_fd_state *st, int pid,
@@ -3303,9 +3352,92 @@ static void ac_clear_protected(void)
     }
 }
 
+static bool __init ac_compat_table_found(void)
+{
+#ifdef AC_NR_COMPAT
+    return ac_compat_tbl.base != 0;
+#else
+    return false;
+#endif
+}
+
+/* A table that was found has a baseline for each of its handlers. */
+static bool __init ac_tbl_baseline_complete(const struct ac_tbl *t)
+{
+    return !t->base ||
+           (t->baseline_ready && bitmap_full(t->captured, t->nr));
+}
+
+/*
+ * Load-time self-test. Each check here stands for a detection that reports
+ * "clean" when it is broken, so nothing else would show the failure. An
+ * example is an ac_module_sane() that rejects every module: the
+ * hidden-module check would then compare against an empty list.
+ *
+ * Call it after misc_register(), when everything it checks is set up. Each
+ * failure goes to the kernel log and to the daemon. Returns their number.
+ */
+static unsigned int __init ac_self_test(void)
+{
+    struct module *m;
+    unsigned int failed = 0, others = 0, sane = 0;
+
+#define AC_SELF_TEST(ok, what)                                              \
+    do {                                                                    \
+        if (!(ok)) {                                                        \
+            failed++;                                                       \
+            pr_err("DEGRADED: self-test failed: %s\n", what);               \
+            ac_emit(AC_EV_INFO, 0, "?",                                     \
+                    "module loaded DEGRADED: self-test failed: %s", what);  \
+        }                                                                   \
+    } while (0)
+
+    /* This module is certainly a real one, and it is always in the list. It
+     * isn't LIVE until ac_init() returns, so check only its layout. */
+    AC_SELF_TEST(ac_module_layout_sane(THIS_MODULE),
+                 "module walk rejects real modules");
+
+    /* The list's own head is always there as well, so a working walk visits
+     * at least that. It can't demand a LIVE module: this one may be the
+     * first that was loaded. */
+    preempt_disable();
+    list_for_each_entry(m, &THIS_MODULE->list, list) {
+        others++;
+        if (ac_module_sane(m))
+            sane++;
+    }
+    preempt_enable();
+    AC_SELF_TEST(others, "module walk visits no other entry");
+
+    /* A missing table is reported by the caller. */
+    if (ac_syscall_table) {
+        AC_SELF_TEST(ac_in_core_text(ac_anchor),
+                     "known syscall handler isn't classified as core text");
+        /* Without _etext, a looked-up _stext gets a 512 MB placeholder for
+         * the end of .text, which modules can lie in. ac_in_core_text()
+         * then needs the module walk, which skips this one until it's LIVE. */
+        AC_SELF_TEST((!ac_etext && !ac_text_end_derived) ||
+                     ac_entry_bad((unsigned long)THIS_MODULE->mem[MOD_TEXT].base),
+                     "module code is accepted as a syscall handler");
+        AC_SELF_TEST(ac_tbl_baseline_complete(&ac_native_tbl),
+                     "syscall handler baseline is incomplete");
+#ifdef AC_NR_COMPAT
+        AC_SELF_TEST(ac_tbl_baseline_complete(&ac_compat_tbl),
+                     "compat syscall handler baseline is incomplete");
+#endif
+    }
+#undef AC_SELF_TEST
+
+    if (!failed)
+        pr_info("self-test passed (%u other live modules visible)\n", sane);
+    return failed;
+}
+
 static int __init ac_init(void)
 {
     int ret;
+    unsigned int i;
+    bool degraded;
 
     /*
      * ac_schedule_kill() (see below) queues a tiny, non-blocking work item
@@ -3401,9 +3533,30 @@ static int __init ac_init(void)
         return ret;
     }
 
-    pr_info("loaded (policy=0x%x, %u kprobes, %u kretprobes, %u protected slots)\n",
+    /* Report every defense that isn't there, in the kernel log and to the
+     * daemon. The module still loads: the remaining ones are worth having.
+     * One event per probe, because an event holds AC_EVENT_DATA bytes and
+     * the joined list can be longer. */
+    for (i = 0; i < ac_degraded_n; i++)
+        ac_emit(AC_EV_INFO, 0, "?",
+                "module loaded DEGRADED (%u/%u): probe %s unavailable; corresponding defense inactive",
+                i + 1, ac_degraded_n, ac_degraded_names[i]);
+    degraded = ac_degraded_n;
+    if (!ac_syscall_table) {
+        degraded = true;
+        ac_emit(AC_EV_INFO, 0, "?",
+                "module loaded DEGRADED: syscall table not located; syscall integrity checks inactive");
+    } else if (IS_ENABLED(CONFIG_COMPAT) && !ac_compat_table_found()) {
+        degraded = true;
+        ac_emit(AC_EV_INFO, 0, "?",
+                "module loaded DEGRADED: compat syscall table not located; 32-bit syscall checks inactive");
+    }
+    if (ac_self_test())
+        degraded = true;
+
+    pr_info("loaded (policy=0x%x, %u kprobes, %u kretprobes, %u protected slots)%s\n",
             ac_policy, ac_kprobes_registered, ac_kretprobes_registered,
-            AC_PROT_MAX);
+            AC_PROT_MAX, degraded ? " [DEGRADED]" : "");
     return 0;
 }
 
