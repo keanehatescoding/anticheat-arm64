@@ -1927,6 +1927,27 @@ static int render_lib_name_matches(const char *base, const char *soname,
     return 1;
 }
 
+/* The path of the file mapped at vi. The module cuts it to fit vi->path, which
+ * may cut or lose the file's name, so a path that fills it is read again,
+ * whole, from map_files. So is one that is missing. Returns NULL if that
+ * fails, or else a string in vi or in buf. */
+static const char *vma_whole_path(int pid, const struct ac_vma_info *vi,
+                                  char *buf, size_t len)
+{
+    if (!vi->path[0] || strlen(vi->path) >= sizeof(vi->path) - 1) {
+        char link[PATH_MAX];
+        ssize_t n;
+
+        map_files_path(link, sizeof(link), pid, vi->start, vi->end);
+        n = readlink(link, buf, len);
+        if (n <= 0 || (size_t)n >= len)
+            return NULL;
+        buf[n] = '\0';
+        return buf;
+    }
+    return vi->path;
+}
+
 /* Single streaming pass over the target's VMAs that collects every
  * executable, file-backed mapping of every AC_RENDER_APIS[] library at
  * once -- one SCAN_BEGIN/SCAN_GET/SCAN_END cycle for all of them,
@@ -1939,6 +1960,7 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
 {
     struct ac_scan_begin b;
     size_t soname_lens[AC_RENDER_APIS_COUNT];
+    char full[PATH_MAX];
     unsigned int v, k;
     int incomplete;
 
@@ -1960,7 +1982,7 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
     for (v = 0; v < b.n_vmas; v++) {
         struct ac_scan_get g;
         struct ac_vma_info *vi;
-        const char *base;
+        const char *path, *base;
 
         memset(&g, 0, sizeof(g));
         g.pid = pid;
@@ -1970,13 +1992,19 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
             break;
         }
         vi = &g.vma;
-        if (!vi->is_file || !vi->path[0])
+        if (!vi->is_file)
             continue;
-        base = strrchr(vi->path, '/');
-        base = base ? base + 1 : vi->path;
+        path = vma_whole_path(pid, vi, full, sizeof(full));
+        if (!path) {
+            incomplete = 1;     /* it may be any of them */
+            continue;
+        }
+        base = strrchr(path, '/');
+        base = base ? base + 1 : path;
         for (k = 0; k < AC_RENDER_APIS_COUNT; k++) {
             struct ac_lib_result *res = &results[k];
             struct ac_render_map *m;
+            size_t len;
 
             if (!render_lib_name_matches(base, AC_RENDER_APIS[k].soname,
                                          soname_lens[k]))
@@ -1993,7 +2021,13 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
             m->start = vi->start;
             m->end = vi->end;
             m->offset = vi->offset;
-            snprintf(m->path, sizeof(m->path), "%s", vi->path);
+            /* For messages. The end of a long path is what has the name. */
+            len = strlen(path);
+            if (len < sizeof(m->path))
+                snprintf(m->path, sizeof(m->path), "%s", path);
+            else
+                snprintf(m->path, sizeof(m->path), "...%s",
+                         path + len - (sizeof(m->path) - 4));
         }
     }
     (void)ioctl(dev_fd, AC_IOCTL_SCAN_END, NULL); /* END only frees snapshot; failure is non-fatal */
@@ -2013,9 +2047,10 @@ static int find_render_lib_maps(int pid, struct ac_lib_result *results)
  * rendering API), -1 (inconclusive), 0 (clean), or 1 (hooked); libpaths[]
  * (same length, each AC_VMA_PATH bytes) is filled on any non-(-2)
  * status. A library not found in a truncated VMA snapshot is -1, not
- * -2: its mapping may just be past the cut-off. So is one whose file is
- * mapped but nowhere executable: there is no code of it to compare, which
- * is also what replacing all of its text leaves. */
+ * -2: its mapping may just be past the cut-off. The same goes if the name
+ * of some mapped file can't be read. So is one whose file is mapped but
+ * nowhere executable: there is no code of it to compare, which is also
+ * what replacing all of its text leaves. */
 static void render_hook_statuses_for(int pid, int *statuses,
                                       char libpaths[][AC_VMA_PATH])
 {
