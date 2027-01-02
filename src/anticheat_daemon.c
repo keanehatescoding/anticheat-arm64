@@ -4544,17 +4544,27 @@ static int json_span_copy(const struct json_span *s, char *out, size_t outsz)
 }
 
 /* The members of a layer that we use. */
-enum { AC_LAYER_NAME, AC_LAYER_LIBRARY, AC_LAYER_DISABLE, AC_LAYER_NVALUES };
+enum {
+    AC_LAYER_NAME,
+    AC_LAYER_LIBRARY,
+    AC_LAYER_DISABLE,
+    AC_LAYER_COMPONENTS,
+    AC_LAYER_NVALUES
+};
 
-/* Adds a layer to *out if it has a name and a library_path; one missing either
- * is skipped, not guessed at. */
+/* Adds a layer to *out if it has a name and either a library_path or
+ * component_layers (a meta-layer names the layers it loads, with no library of
+ * its own; the loader accepts it the same way, v1.4.326). One missing both is
+ * skipped, not guessed at. */
 static void ac_manifest_add_layer(struct ac_manifest_layers *out,
                                   const struct json_span *value)
 {
     struct ac_implicit_layer *l;
     int exact;
+    int has_lib = value[AC_LAYER_LIBRARY].p != NULL;
+    int has_components = value[AC_LAYER_COMPONENTS].p != NULL;
 
-    if (!value[AC_LAYER_NAME].p || !value[AC_LAYER_LIBRARY].p)
+    if (!value[AC_LAYER_NAME].p || (!has_lib && !has_components))
         return;
     if (out->count >= AC_MANIFEST_MAX_LAYERS) {
         out->unread = 1;
@@ -4562,8 +4572,11 @@ static void ac_manifest_add_layer(struct ac_manifest_layers *out,
     }
     l = &out->layer[out->count++];
     exact = json_span_copy(&value[AC_LAYER_NAME], l->name, sizeof(l->name));
-    exact &= json_span_copy(&value[AC_LAYER_LIBRARY], l->library_path,
-                            sizeof(l->library_path));
+    if (has_lib)
+        exact &= json_span_copy(&value[AC_LAYER_LIBRARY], l->library_path,
+                                sizeof(l->library_path));
+    else
+        l->library_path[0] = '\0';
     if (value[AC_LAYER_DISABLE].p)
         exact &= json_span_copy(&value[AC_LAYER_DISABLE], l->disable_env,
                                 sizeof(l->disable_env));
@@ -4595,7 +4608,7 @@ static void ac_parse_layer_manifest(const char *json, size_t len,
 {
     static const char *const root_names[] = { "layer", "layers" };
     static const char *const layer_names[AC_LAYER_NVALUES] = {
-        "name", "library_path", "disable_environment",
+        "name", "library_path", "disable_environment", "component_layers",
     };
     enum { LAYER, LAYERS };
     struct json_span value[AC_LAYER_NVALUES], s;
@@ -4633,6 +4646,14 @@ static void ac_parse_layer_manifest(const char *json, size_t len,
                         member = json_member_index(&s, layer_names,
                                                    AC_LAYER_NVALUES,
                                                    &layer_seen, &odd);
+                    /* component_layers is an array; we only need to know it's
+                     * there (a meta-layer needs no library_path). */
+                    if (layer_depth && depth == layer_depth &&
+                        member == AC_LAYER_COMPONENTS &&
+                        !value[AC_LAYER_COMPONENTS].p) {
+                        value[AC_LAYER_COMPONENTS].p = s.p;
+                        value[AC_LAYER_COMPONENTS].len = 0;
+                    }
                 } else if (in_disable && depth == layer_depth + 1 &&
                            !value[AC_LAYER_DISABLE].p) {
                     value[AC_LAYER_DISABLE] = s; /* the loader uses the first */

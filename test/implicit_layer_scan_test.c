@@ -592,6 +592,65 @@ static void test_manifest_layers(void)
     }
 }
 
+static void test_meta_layer_manifest(void)
+{
+    /* A meta-layer names component_layers and has no library_path; the loader
+     * accepts it (it needs library_path only when component_layers is absent,
+     * v1.4.326) and loads the layers it names. It must be reported, with no
+     * library path (#201). */
+    static const char meta[] =
+        "{\"file_format_version\":\"1.1.2\",\"layer\":{"
+        "\"name\":\"VK_LAYER_AC_META\",\"type\":\"GLOBAL\","
+        "\"api_version\":\"1.3.0\","
+        "\"component_layers\":[\"VK_LAYER_A\",\"VK_LAYER_B\"],"
+        "\"disable_environment\":{\"DISABLE_META\":\"1\"}}}";
+    static const char meta_no_disable[] =
+        "{\"file_format_version\":\"1.1.2\",\"layer\":{"
+        "\"name\":\"VK_LAYER_AC_META2\",\"type\":\"GLOBAL\","
+        "\"api_version\":\"1.3.0\","
+        "\"component_layers\":[\"VK_LAYER_A\"]}}";
+    /* A layer with neither library_path nor component_layers is not a layer
+     * the loader can load, so it is skipped. */
+    static const char neither[] =
+        "{\"file_format_version\":\"1.1.2\",\"layer\":{"
+        "\"name\":\"VK_LAYER_AC_BROKEN\",\"type\":\"GLOBAL\","
+        "\"api_version\":\"1.3.0\"}}";
+    /* A meta-layer alongside a regular layer in one manifest. */
+    static const char mixed[] =
+        "{\"file_format_version\":\"1.1.2\",\"layers\":["
+        "{\"name\":\"VK_LAYER_AC_META3\",\"type\":\"GLOBAL\","
+        "\"api_version\":\"1.3.0\",\"component_layers\":[\"VK_LAYER_A\"]},"
+        "{\"name\":\"VK_LAYER_AC_REG\",\"type\":\"GLOBAL\","
+        "\"api_version\":\"1.3.0\",\"library_path\":\"/reg.so\"}]}";
+    struct ac_manifest_layers m;
+
+    ac_parse_layer_manifest(meta, sizeof(meta) - 1, &m);
+    CHECK(m.count == 1 && !m.unread, "meta-layer: parsed");
+    CHECK(strcmp(m.layer[0].name, "VK_LAYER_AC_META") == 0,
+          "meta-layer: name");
+    CHECK(m.layer[0].library_path[0] == '\0',
+          "meta-layer: no library path");
+    CHECK(strcmp(m.layer[0].disable_env, "DISABLE_META") == 0,
+          "meta-layer: disable variable kept");
+
+    ac_parse_layer_manifest(meta_no_disable, sizeof(meta_no_disable) - 1, &m);
+    CHECK(m.count == 1 && strcmp(m.layer[0].name, "VK_LAYER_AC_META2") == 0 &&
+          m.layer[0].library_path[0] == '\0',
+          "meta-layer without disable: reported");
+
+    ac_parse_layer_manifest(neither, sizeof(neither) - 1, &m);
+    CHECK(m.count == 0, "layer with neither library_path nor component_layers: skipped");
+
+    ac_parse_layer_manifest(mixed, sizeof(mixed) - 1, &m);
+    CHECK(m.count == 2, "mixed meta+regular: both reported");
+    CHECK(strcmp(m.layer[0].name, "VK_LAYER_AC_META3") == 0 &&
+          m.layer[0].library_path[0] == '\0',
+          "mixed meta+regular: meta has no library path");
+    CHECK(strcmp(m.layer[1].name, "VK_LAYER_AC_REG") == 0 &&
+          strcmp(m.layer[1].library_path, "/reg.so") == 0,
+          "mixed meta+regular: regular keeps library path");
+}
+
 int main(void)
 {
     static struct ac_implicit_layer layers[AC_MAX_IMPLICIT_LAYERS];
@@ -650,6 +709,7 @@ int main(void)
     /* --- Which disable variable counts. --- */
     test_disable_variable();
     test_manifest_layers();
+    test_meta_layer_manifest();
     {
         char dir[PATH_MAX], path[PATH_MAX];
         FILE *f;
