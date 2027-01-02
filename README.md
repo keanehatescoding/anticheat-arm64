@@ -1363,6 +1363,13 @@ design).
   labels and not always probe-able), the module derives the text bounds
   from the syscall table entries themselves and falls back to a ±64 MB
   window around a known handler — both cover all legitimate handlers.
+- A defense that can't work on the running kernel is reported, not skipped
+  silently: a missing essential probe, a syscall table that wasn't found, or a
+  failed self-test. The self-test checks that the module walk accepts a real
+  module, that a known syscall handler counts as core text while module code
+  doesn't, and that every syscall handler has a baseline. Each problem is
+  logged, sent to the daemon as a `module loaded DEGRADED...` event, and marks
+  the `loaded (...)` line with `[DEGRADED]`.
 - Kernel addresses are KASLR-randomized at boot; kprobe lookups return
   *runtime* addresses, so the table scan uses the live image (no hardcoded
   vmlinux offsets).
