@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")" || exit 1
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+command -v strace >/dev/null 2>&1 || { echo "strace is required"; exit 1; }
 
 # Serialize concurrent diagnostic runs (issue thread): module loading,
 # diagnostics, protection checks and cleanup must not overlap, otherwise one
@@ -142,7 +143,7 @@ kill "$P" 2>/dev/null
 kill -CONT "$P" 2>/dev/null
 wait "$P" 2>/dev/null
 P=""
-echo "strace -p non-protected rc=$rc   (0 = attach worked, 124 = hung/timed out)"
+echo "strace -p non-protected rc=$rc   (124 = attached until timeout, expected; other = attach failed/denied)"
 
 echo
 echo "== protected process + attach =="
@@ -174,7 +175,7 @@ rm -f "$CHILD_PIDFILE"
 CHILD_PIDFILE=""
 echo "victim=$V child=$C"
 timeout 2 strace -p $V -e trace=none >/dev/null 2>&1; rc=$?
-echo "strace -p protected rc=$rc"
+echo "strace -p protected rc=$rc   (non-zero and not 124 = denied, expected; 124 = hung attached, BAD)"
 echo "list:"
 ./anticheat list
 
