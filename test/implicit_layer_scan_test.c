@@ -515,8 +515,8 @@ static void test_disable_variable(void)
                      T_DIS(v) "}"
 #define T_V(v)       "\"file_format_version\":\"" v "\","
 
-/* `want` is each layer's name, with ":" and its disable variable if that
- * counts, and "?" at the end if there may be more. */
+/* `want` is each layer's name, with "!" if it has no library path, ":" and its
+ * disable variable if that counts, and "?" at the end if there may be more. */
 static void test_manifest_layers(void)
 {
     static const struct {
@@ -561,6 +561,19 @@ static void test_manifest_layers(void)
         { "one more", "{\"layers\":[" T_L("1") "," T_L("2") "," T_L("3")
           "," T_L("4") "," T_L("5") "," T_L("6") "," T_L("7") "," T_L("8")
           "," T_L("9") "]}", "1 2 3 4 5 6 7 8 ?" },
+        { "a meta-layer", "{\"layers\":[{\"name\":\"A\",\"component_layers\":["
+          "\"B\",\"name\"]," T_DIS("X") "}," T_LD("B", "Y") "]}",
+          "A!:X B:Y " },
+        { "a meta-layer with a path that isn't a string", "{\"layer\":{"
+          "\"name\":\"A\",\"library_path\":1,\"component_layers\":[]}}", "A! " },
+        { "a meta-layer with odd members", "{\"layer\":{\"name\":\"A\","
+          "\"Component_Layers\":[\"B\"]," T_DIS("X") "}}", "A! " },
+        { "one with both a path and components", "{\"layer\":{\"name\":\"A\","
+          "\"library_path\":\"/A.so\",\"component_layers\":[\"B\"]}}", "A " },
+        { "none with components but no name", "{\"layer\":{"
+          "\"component_layers\":[\"B\"]}}", "" },
+        { "none without a path or components", "{\"layers\":[{\"name\":\"A\","
+          "\"component_layers\":[\"B\"]},{\"name\":\"B\"}]}", "A! " },
         { "none in a driver's manifest", "{\"ICD\":{\"library_path\":"
           "\"/d.so\",\"api_version\":\"1.4.0\"}}", "" },
         { "none in other files", "[1, \"name\", {}]", "" },
@@ -575,15 +588,16 @@ static void test_manifest_layers(void)
         got[0] = '\0';
         for (j = 0, off = 0, libs = 1; j < m.count; j++) {
             const struct ac_implicit_layer *l = &m.layer[j];
-            int len = snprintf(got + off, sizeof(got) - off, "%.20s%s%.20s ",
-                               l->name, l->disable_env[0] ? ":" : "",
+            int len = snprintf(got + off, sizeof(got) - off, "%.20s%s%s%.20s ",
+                               l->name, l->library_path[0] ? "" : "!",
+                               l->disable_env[0] ? ":" : "",
                                l->disable_env);
 
             if (len < 0 || (size_t)len >= sizeof(got) - off)
                 break;
             off += (size_t)len;
             snprintf(lib, sizeof(lib), "/%.20s.so", l->name);
-            libs &= strcmp(l->library_path, lib) == 0;
+            libs &= !l->library_path[0] || strcmp(l->library_path, lib) == 0;
         }
         if (m.unread)
             snprintf(got + off, sizeof(got) - off, "?");
