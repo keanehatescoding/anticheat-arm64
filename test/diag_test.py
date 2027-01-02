@@ -30,6 +30,7 @@ id() { record "id $*"; echo "$TEST_UID"; }
 }
 uname() { record "uname $*"; echo fixture; }
 free() { echo fixture; }
+strace() { :; }   # only looked for; timeout() below stands in for the runs
 dmesg() { echo 'anticheat probe fixture'; }
 grep() {
     if builtin [ "${2:-}" = /proc/kallsyms ]; then return 0; fi

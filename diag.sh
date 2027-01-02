@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")" || exit 1
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
+command -v strace >/dev/null 2>&1 || { echo "strace is required"; exit 1; }
 
 # Serialize concurrent diagnostic runs (issue thread): module loading,
 # diagnostics, protection checks and cleanup must not overlap, otherwise one
