@@ -72,6 +72,8 @@ Most changes don't need root or a VM:
 - **Server** — `./server/test_server.sh`,
   `python3 server/test_ratelimiter_unit.py`, and
   `python3 server/test_store_retention_unit.py`, all plain userspace.
+  CI also runs them on each supported distribution; `scripts/server-tests.sh`
+  shows how to do that in a container.
 - **A specific kernel-side behavior** — there's a purpose-built live test
   helper for most of the trickier ones: `priv-drop-test`, `render-hook-test`,
   `mount-ns-test`, `anon-exec-test`, `thread-exit-migration-test`,
