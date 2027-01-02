@@ -336,6 +336,20 @@ echo "AC_KASAN_BOOT: sys_call_table=\$SCT __arm64_sys_read=\$RH ac_scan_window=\
 insmod ./anticheat.ko ac_verbose=1 ac_scan_window=\$WIN || { echo "AC_KASAN_BOOT: insmod failed"; exit 1; }
 sleep 0.3
 
+# The module must report no lost defense on this kernel: its load-time
+# self-test passed, and it said so without [DEGRADED]. Tracing off, so the
+# trace can't print text that the host-side checks look for.
+set +x
+load_log=\$(dmesg | grep "anticheat: ")
+if printf '%s\n' "\$load_log" | grep -q "anticheat: self-test passed" &&
+    printf '%s\n' "\$load_log" | grep "anticheat: loaded (" | grep -qv "DEGRADED"; then
+    echo "AC_KASAN_BOOT: load self-test ok"
+else
+    printf '%s\n' "\$load_log" | grep -E "DEGRADED|not located|self-test|loaded \("
+    echo "AC_KASAN_BOOT: load self-test FAIL"
+fi
+set -x
+
 ./anticheat status
 echo "AC_KASAN_BOOT: status exited \$?"
 
@@ -550,6 +564,13 @@ if ! grep -q 'AC_KASAN_BOOT: syscalls exited 0' "$CONSOLE_LOG"; then
     echo "FAIL: 'anticheat syscalls' did not exit 0 -- the syscall table was" >&2
     echo "      not located, so the integrity check was off. See the" >&2
     echo "      'syscall table not found' line in $CONSOLE_LOG." >&2
+    exit 1
+fi
+
+# The module must have loaded with every defense active. A missing marker
+# fails as well.
+if ! grep -q "AC_KASAN_BOOT: load self-test ok" "$CONSOLE_LOG"; then
+    echo "FAIL: the module loaded DEGRADED, or its load-time self-test didn't pass. See $CONSOLE_LOG." >&2
     exit 1
 fi
 
